@@ -1,6 +1,7 @@
 import { redactSecrets } from './config-store.mjs';
 import { buildUpstreamHeaders, buildUpstreamUrl } from './gateway-server.mjs';
 import { PROVIDER_ID } from './llm-adapter.mjs';
+import { discoverUpstreamModels } from './model-discovery.mjs';
 
 function jsonResponse(body, status = 200) {
   return Response.json(body, {
@@ -29,6 +30,7 @@ export function createManagementHandlers({
   getGatewayState = () => ({ status: 'stopped', listenUrl: '', host: '', port: 0, error: null }),
   getDshState = () => ({ llmRegistered: false, skillRegistered: false, subagentSelection: null }),
   onGatewayConfigChange = async () => {},
+  onAuthorizeSubagent = async () => ({ synced: false, reason: 'not-supported' }),
   fetchImpl = globalThis.fetch
 } = {}) {
   function buildStatusPayload() {
@@ -55,6 +57,7 @@ export function createManagementHandlers({
         configuredHost: cfg.gateway.host,
         configuredPort: cfg.gateway.port,
         autoPort: cfg.gateway.autoPort,
+        autoAuthorizeSubagent: cfg.gateway.autoAuthorizeSubagent !== false,
         hasGatewayToken: Boolean(cfg.gateway.gatewayToken)
       },
       dsh: {
@@ -191,6 +194,45 @@ export function createManagementHandlers({
         if (!api) return jsonResponse({ ok: false, error: `API "${id}" not found` }, 404);
         const probe = await probeApi(api);
         return jsonResponse({ ok: true, probe });
+      }
+      if (pathname === '/api/easy-proxy/apis/discover' && method === 'POST') {
+        const body = await readJson(req);
+        const targetId = typeof body?.targetId === 'string' && body.targetId.trim() ? body.targetId.trim() : '';
+        const existing = targetId ? configStore.getApi(targetId) : null;
+        const baseUrl = (typeof body?.baseUrl === 'string' && body.baseUrl.trim())
+          ? body.baseUrl.trim()
+          : (existing?.baseUrl || '');
+        const protocol = (typeof body?.protocol === 'string' && body.protocol.trim())
+          ? body.protocol.trim().toLowerCase()
+          : (existing?.protocol || 'openai');
+        const authHeader = (typeof body?.authHeader === 'string' && body.authHeader.trim())
+          ? body.authHeader.trim()
+          : (existing?.authHeader || 'auto');
+        const apiKey = body?.clearApiKey === true
+          ? ''
+          : (typeof body?.apiKey === 'string' && body.apiKey.length > 0
+              ? body.apiKey
+              : (existing?.apiKey || ''));
+        const extraHeaders = (body?.extraHeaders && typeof body.extraHeaders === 'object' && !Array.isArray(body.extraHeaders))
+          ? body.extraHeaders
+          : (existing?.extraHeaders || {});
+        const discovered = await discoverUpstreamModels({
+          baseUrl,
+          apiKey,
+          protocol,
+          authHeader,
+          extraHeaders,
+          fetchImpl,
+          secrets: configStore.getSecrets()
+        });
+        return jsonResponse({ ok: true, ...discovered });
+      }
+      if (pathname === '/api/easy-proxy/subagent-auth' && method === 'POST') {
+        const body = await readJson(req).catch(() => ({}));
+        const result = await onAuthorizeSubagent({
+          forceEnable: body?.enable !== false
+        });
+        return jsonResponse({ ok: true, result, status: buildStatusPayload() });
       }
 
       const apiActionMatch = /^\/api\/easy-proxy\/apis\/([^/]+)\/(toggle|test)$/.exec(pathname);

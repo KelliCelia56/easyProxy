@@ -13,9 +13,23 @@ window.__ModuleLoader__.load({
       toggleApi: 'api/easy-proxy/apis/toggle',
       deleteApi: 'api/easy-proxy/apis/delete',
       testApi: 'api/easy-proxy/apis/test',
+      discover: 'api/easy-proxy/apis/discover',
+      subagentAuth: 'api/easy-proxy/subagent-auth',
       logs: 'api/easy-proxy/logs',
       resetStats: 'api/easy-proxy/stats/reset'
     };
+
+    const EFFORT_OPTIONS = [
+      { id: 'off', zh: 'off 关闭', en: 'off' },
+      { id: 'low', zh: 'low 低', en: 'low' },
+      { id: 'medium', zh: 'medium 中', en: 'medium' },
+      { id: 'high', zh: 'high 高', en: 'high' },
+      { id: 'xhigh', zh: 'xhigh 超高', en: 'xhigh' },
+      { id: 'max', zh: 'max 最大', en: 'max' }
+    ];
+
+    const COMMON_5_EFFORTS = ['off', 'medium', 'high', 'xhigh', 'max'];
+    const ALL_6_EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
 
     function isZh(ctx) {
       let lang = '';
@@ -126,6 +140,9 @@ window.__ModuleLoader__.load({
       contextWindow: '128000',
       maxTokens: '8192',
       supportsImages: false,
+      reasoningEfforts: [],
+      defaultReasoningEffort: '',
+      reasoningFormat: 'auto',
       exposeToDsh: true,
       enabled: true,
       notes: '',
@@ -209,6 +226,9 @@ window.__ModuleLoader__.load({
         contextWindow: String(api.contextWindow ?? 128000),
         maxTokens: String(api.maxTokens ?? 8192),
         supportsImages: Boolean(api.supportsImages),
+        reasoningEfforts: Array.isArray(api.reasoningEfforts) ? [...api.reasoningEfforts] : [],
+        defaultReasoningEffort: api.defaultReasoningEffort || '',
+        reasoningFormat: api.reasoningFormat || 'auto',
         exposeToDsh: api.protocol !== 'passthrough' && api.exposeToDsh !== false,
         enabled: api.enabled !== false,
         notes: api.notes || '',
@@ -216,6 +236,22 @@ window.__ModuleLoader__.load({
           ? JSON.stringify(api.extraHeaders, null, 2)
           : ''
       };
+    }
+
+    function parseExtraModelsText(text) {
+      return String(text || '')
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+
+    function suggestApiId(modelId) {
+      return String(modelId || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^[^a-z0-9]+/, '')
+        .replace(/-+/g, '-')
+        .slice(0, 64);
     }
 
     const S = {
@@ -473,6 +509,50 @@ window.__ModuleLoader__.load({
           : 'var(--dsw-alias-state-business-primary, #2563eb)',
         transition: 'width 0.2s ease'
       }),
+      chip: (active) => ({
+        minHeight: '40px',
+        padding: '7px 12px',
+        borderRadius: '999px',
+        border: `1px solid ${
+          active
+            ? 'var(--dsw-alias-button-primary-fill, #2563eb)'
+            : 'var(--dsw-alias-border-l3, rgba(128,128,128,0.32))'
+        }`,
+        background: active
+          ? 'var(--dsw-alias-button-primary-fill, #2563eb)'
+          : 'var(--dsw-alias-bg-base, transparent)',
+        color: active
+          ? 'var(--dsw-alias-label-primary-foreground, #ffffff)'
+          : 'var(--dsw-alias-label-primary, inherit)',
+        fontSize: '13px',
+        fontWeight: active ? 600 : 500,
+        cursor: 'pointer'
+      }),
+      discoverBox: {
+        padding: '10px',
+        borderRadius: '10px',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.28))',
+        background: 'var(--dsw-alias-bg-base, transparent)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px'
+      },
+      discoverList: {
+        maxHeight: '280px',
+        overflowY: 'auto',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px'
+      },
+      discoverItem: {
+        padding: '9px 10px',
+        borderRadius: '9px',
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.22))',
+        background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.05))',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px'
+      },
       logRow: {
         padding: '9px 11px',
         borderRadius: '8px',
@@ -501,6 +581,7 @@ window.__ModuleLoader__.load({
         host: '127.0.0.1',
         port: '18080',
         autoPort: true,
+        autoAuthorizeSubagent: true,
         gatewayToken: '',
         clearGatewayToken: false
       });
@@ -508,6 +589,10 @@ window.__ModuleLoader__.load({
       const [probeResults, setProbeResults] = useState({});
       const [copyFallback, setCopyFallback] = useState(null);
       const [autoRefresh, setAutoRefresh] = useState(true);
+      const [discoverBusy, setDiscoverBusy] = useState(false);
+      const [discoverError, setDiscoverError] = useState('');
+      const [discoveredModels, setDiscoveredModels] = useState(null);
+      const [discoverFilter, setDiscoverFilter] = useState('');
       const timerRef = useRef(null);
 
       const refreshAll = useCallback(async ({ includeConfig = false, includeLogs = false } = {}) => {
@@ -524,6 +609,7 @@ window.__ModuleLoader__.load({
               host: gw.host || '127.0.0.1',
               port: String(gw.port ?? 18080),
               autoPort: gw.autoPort !== false,
+              autoAuthorizeSubagent: gw.autoAuthorizeSubagent !== false,
               gatewayToken: '',
               clearGatewayToken: false
             }));
@@ -565,11 +651,17 @@ window.__ModuleLoader__.load({
 
       const openNewForm = () => {
         setForm({ ...EMPTY_FORM });
+        setDiscoveredModels(null);
+        setDiscoverError('');
+        setDiscoverFilter('');
         setTab('form');
       };
 
       const openEditForm = (api) => {
         setForm(apiToForm(api));
+        setDiscoveredModels(null);
+        setDiscoverError('');
+        setDiscoverFilter('');
         setTab('form');
       };
 
@@ -578,9 +670,132 @@ window.__ModuleLoader__.load({
           const next = { ...prev, [key]: value };
           if (key === 'protocol' && value === 'passthrough') {
             next.exposeToDsh = false;
+            next.reasoningEfforts = [];
+            next.defaultReasoningEffort = '';
           }
           return next;
         });
+      };
+
+      const toggleEffort = (effortId) => {
+        setForm((prev) => {
+          const current = Array.isArray(prev.reasoningEfforts) ? prev.reasoningEfforts : [];
+          const has = current.includes(effortId);
+          const nextSet = new Set(current);
+          if (has) nextSet.delete(effortId);
+          else nextSet.add(effortId);
+          const ordered = ALL_6_EFFORTS.filter((e) => nextSet.has(e));
+          const nextDefault = ordered.includes(prev.defaultReasoningEffort) ? prev.defaultReasoningEffort : '';
+          return { ...prev, reasoningEfforts: ordered, defaultReasoningEffort: nextDefault };
+        });
+      };
+
+      const setEffortPreset = (preset) => {
+        setForm((prev) => ({
+          ...prev,
+          reasoningEfforts: [...preset],
+          defaultReasoningEffort: preset.includes(prev.defaultReasoningEffort)
+            ? prev.defaultReasoningEffort
+            : (preset.includes('high') ? 'high' : (preset[0] || ''))
+        }));
+      };
+
+      const discoverModels = async () => {
+        setDiscoverBusy(true);
+        setDiscoverError('');
+        try {
+          let extraHeaders = {};
+          if (form.extraHeadersText.trim()) {
+            const parsed = JSON.parse(form.extraHeadersText);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              extraHeaders = parsed;
+            }
+          }
+          const res = await requestJson(API.discover, {
+            method: 'POST',
+            body: JSON.stringify({
+              targetId: form.targetId,
+              baseUrl: form.baseUrl.trim(),
+              protocol: form.protocol,
+              authHeader: form.authHeader.trim() || 'auto',
+              ...(form.apiKey ? { apiKey: form.apiKey } : {}),
+              ...(form.clearApiKey ? { clearApiKey: true } : {}),
+              extraHeaders
+            })
+          });
+          setDiscoveredModels(Array.isArray(res.models) ? res.models : []);
+          if (!res.models || res.models.length === 0) {
+            setDiscoverError(t('接口返回成功，但未发现可用模型。', 'Endpoint returned 0 models.'));
+          }
+        } catch (err) {
+          setDiscoverError(err.message);
+        } finally {
+          setDiscoverBusy(false);
+        }
+      };
+
+      const pickDefaultModel = (m) => {
+        setForm((prev) => {
+          const next = { ...prev, model: m.id };
+          if (!prev.targetId && !prev.id.trim()) {
+            const suggested = suggestApiId(m.id);
+            if (suggested) next.id = suggested;
+          }
+          if (!prev.targetId && !prev.name.trim()) {
+            next.name = m.name || m.id;
+          }
+          if (m.contextWindow) next.contextWindow = String(m.contextWindow);
+          if (m.maxTokens) next.maxTokens = String(m.maxTokens);
+          if (m.supportsImages === true) next.supportsImages = true;
+          if (m.supportsReasoning === true && prev.reasoningEfforts.length === 0) {
+            next.reasoningEfforts = [...COMMON_5_EFFORTS];
+            next.defaultReasoningEffort = 'high';
+          }
+          return next;
+        });
+      };
+
+      const toggleExtraModel = (modelId) => {
+        setForm((prev) => {
+          const items = parseExtraModelsText(prev.extraModelsText);
+          const idx = items.indexOf(modelId);
+          if (idx >= 0) items.splice(idx, 1);
+          else items.push(modelId);
+          return { ...prev, extraModelsText: items.join(', ') };
+        });
+      };
+
+      const authorizeSubagentNow = async () => {
+        setBusy(true);
+        setNotice(null);
+        try {
+          const res = await requestJson(API.subagentAuth, {
+            method: 'POST',
+            body: JSON.stringify({ enable: true })
+          });
+          if (res.status) setStatusData(res.status);
+          if (res.result?.synced) {
+            setNotice({
+              tone: 'ok',
+              text: t(
+                `已实时授权 ${(res.result.easyProxyModels || []).length} 个 EasyProxy 模型给 DSH 子智能体，立即生效无需重启。`,
+                `Authorized ${(res.result.easyProxyModels || []).length} EasyProxy model(s) for DSH subagents (live, no restart needed).`
+              )
+            });
+          } else {
+            setNotice({
+              tone: 'warn',
+              text: t(
+                `未能自动写入 DSH 设置（${res.result?.reason || res.result?.error || 'unknown'}）。请手动前往「插件 → 子智能体 → 模型选择」开启并勾选 easy-proxy。`,
+                `Could not update DSH settings automatically (${res.result?.reason || res.result?.error || 'unknown'}). Enable it manually in Plugins → Subagent → Model selection.`
+              )
+            });
+          }
+        } catch (err) {
+          setNotice({ tone: 'err', text: err.message });
+        } finally {
+          setBusy(false);
+        }
       };
 
       const saveApi = async (e) => {
@@ -616,6 +831,9 @@ window.__ModuleLoader__.load({
             contextWindow: Number(form.contextWindow || 128000),
             maxTokens: Number(form.maxTokens || 8192),
             supportsImages: Boolean(form.supportsImages),
+            reasoningEfforts: form.protocol === 'passthrough' ? [] : (form.reasoningEfforts || []),
+            defaultReasoningEffort: form.protocol === 'passthrough' ? '' : (form.defaultReasoningEffort || ''),
+            reasoningFormat: form.reasoningFormat || 'auto',
             exposeToDsh: form.protocol !== 'passthrough' && Boolean(form.exposeToDsh),
             enabled: Boolean(form.enabled),
             notes: form.notes.trim(),
@@ -703,6 +921,7 @@ window.__ModuleLoader__.load({
             host: gwForm.host.trim() || '127.0.0.1',
             port: Number(gwForm.port || 18080),
             autoPort: gwForm.autoPort,
+            autoAuthorizeSubagent: gwForm.autoAuthorizeSubagent,
             ...(gwForm.gatewayToken ? { gatewayToken: gwForm.gatewayToken } : {}),
             ...(gwForm.clearGatewayToken ? { clearGatewayToken: true } : {})
           };
@@ -741,9 +960,20 @@ window.__ModuleLoader__.load({
       const apis = configData?.apis || [];
       const listenUrl = gw?.listenUrl || '';
       const subSel = dsh?.subagentSelection;
+      const allowedEasySet = new Set(subSel?.allowedEasyProxyModels || []);
+      const allEasyModels = dsh?.allEasyProxyModels || [];
+      const missingSubagentModels = allEasyModels.filter((m) => !allowedEasySet.has(m));
       const missingSubagentAuth = dsh?.llmRegistered
-        && (dsh?.allEasyProxyModels?.length || 0) > 0
-        && (!subSel?.enabled || (subSel?.allowedEasyProxyModels?.length || 0) === 0);
+        && allEasyModels.length > 0
+        && (!subSel?.enabled || missingSubagentModels.length > 0);
+      const extraModelsList = parseExtraModelsText(form.extraModelsText);
+      const filteredDiscovered = Array.isArray(discoveredModels)
+        ? discoveredModels.filter((m) => {
+            const q = discoverFilter.trim().toLowerCase();
+            if (!q) return true;
+            return m.id.toLowerCase().includes(q) || String(m.name || '').toLowerCase().includes(q);
+          })
+        : [];
 
       const statusTone = gw?.status === 'ready' ? 'ok' : gw?.status === 'error' ? 'err' : 'warn';
       const statusText = gw?.status === 'ready'
@@ -823,9 +1053,19 @@ window.__ModuleLoader__.load({
           tab === 'apis' ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
             // Subagent readiness banner
             missingSubagentAuth ? h('div', { style: S.banner('warn') },
-              t(
-                '提示：已将模型注册到 DSH（provider: easy-proxy），但尚未在 DSH「设置 → 子代理模型选择」中授权。开启后即可用 /easy-proxy 技能派发单轮子代理并继承预设提示词。',
-                'Tip: Models are registered under provider "easy-proxy", but not yet allowed in Settings → Subagent Model Selection. Enable them there to use the /easy-proxy one-turn subagent skill.'
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                h('span', null, t(
+                  `检测到 ${missingSubagentModels.length || allEasyModels.length} 个 EasyProxy 模型尚未授权给 DSH 子智能体（${!subSel?.enabled ? '子智能体模型选择未开启' : '未全部勾选'}）。点下方按钮可立即自动授权，或手动前往「插件 → 子智能体 → 模型选择」。`,
+                  `${missingSubagentModels.length || allEasyModels.length} EasyProxy model(s) are not yet authorized for DSH subagents. Tap below to authorize live, or open Plugins → Subagent → Model selection.`
+                )),
+                h('div', { style: S.row },
+                  h('button', {
+                    type: 'button',
+                    style: S.btnPrimary,
+                    disabled: busy,
+                    onClick: () => void authorizeSubagentNow()
+                  }, t('一键授权给子智能体', 'Authorize for subagents'))
+                )
               )
             ) : null,
 
@@ -920,7 +1160,16 @@ window.__ModuleLoader__.load({
                   api.protocol !== 'passthrough' && api.exposeToDsh !== false
                     ? h('div', { style: { ...S.hint, marginTop: '4px' } },
                         t('DSH 模型: ', 'DSH Model: ') + `easy-proxy / ${api.id}`
-                        + (api.extraModels?.length ? ` (+${api.extraModels.length})` : ''))
+                        + (api.extraModels?.length ? ` (+${api.extraModels.length})` : '')
+                        + (subSel?.enabled && allowedEasySet.has(api.id)
+                          ? t(' · ✓ 子智能体已授权', ' · ✓ Authorized')
+                          : t(' · 未授权子智能体', ' · Not authorized')))
+                    : null,
+                  Array.isArray(api.reasoningEfforts) && api.reasoningEfforts.length > 0
+                    ? h('div', { style: { ...S.hint, marginTop: '3px' } },
+                        t('思考强度: ', 'Reasoning: ')
+                        + (api.defaultReasoningEffort ? `${api.defaultReasoningEffort} ` : '')
+                        + `(${api.reasoningEfforts.join('/')})`)
                     : null
                 ),
 
@@ -1089,6 +1338,128 @@ window.__ModuleLoader__.load({
                 h('span', null, t('清除已保存的 API Key', 'Clear stored API Key'))
               ) : null
             ),
+
+            form.protocol !== 'passthrough' ? h('div', { style: S.field },
+              h('div', { style: { ...S.row, justifyContent: 'space-between' } },
+                h('label', { style: S.label }, t('上游模型列表', 'Upstream model discovery')),
+                h('button', {
+                  type: 'button',
+                  style: { ...S.btn, minHeight: '40px', padding: '7px 14px', fontSize: '13px' },
+                  disabled: discoverBusy || !form.baseUrl.trim(),
+                  onClick: () => void discoverModels()
+                }, discoverBusy ? t('获取中…', 'Fetching…') : t('获取模型列表', 'Fetch models'))
+              ),
+              discoverError ? h('div', { style: S.banner('err') }, discoverError) : null,
+              Array.isArray(discoveredModels) && discoveredModels.length > 0 ? h('div', { style: S.discoverBox },
+                h('div', { style: { ...S.row, justifyContent: 'space-between' } },
+                  h('span', { style: S.hint },
+                    t(`共获取 ${discoveredModels.length} 个模型，匹配 ${filteredDiscovered.length} 个`,
+                      `${discoveredModels.length} fetched, ${filteredDiscovered.length} shown`)),
+                  h('button', {
+                    type: 'button',
+                    style: { ...S.btn, minHeight: '34px', padding: '4px 10px', fontSize: '12px' },
+                    onClick: () => setDiscoveredModels(null)
+                  }, t('收起', 'Hide'))
+                ),
+                h('input', {
+                  type: 'search',
+                  value: discoverFilter,
+                  placeholder: t('搜索模型 ID 或名称…', 'Filter models…'),
+                  autoCapitalize: 'none',
+                  autoCorrect: 'off',
+                  style: S.input,
+                  onChange: (e) => setDiscoverFilter(e.target.value)
+                }),
+                h('div', { style: S.discoverList },
+                  ...filteredDiscovered.slice(0, 80).map((m) => {
+                    const isDefault = form.model === m.id;
+                    const isExtra = extraModelsList.includes(m.id);
+                    const meta = [
+                      m.contextWindow ? `${Math.round(m.contextWindow / 1000)}K ctx` : '',
+                      m.maxTokens ? `${Math.round(m.maxTokens / 1000)}K out` : '',
+                      m.supportsImages ? t('图', 'img') : '',
+                      m.supportsReasoning ? t('思考', 'think') : ''
+                    ].filter(Boolean).join(' · ');
+                    return h('div', { key: m.id, style: S.discoverItem },
+                      h('div', { style: { minWidth: 0 } },
+                        h('div', { style: { fontSize: '14px', fontWeight: 600, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', overflowWrap: 'anywhere' } }, m.id),
+                        meta ? h('div', { style: S.hint }, meta) : null
+                      ),
+                      h('div', { style: S.row },
+                        h('button', {
+                          type: 'button',
+                          style: isDefault ? { ...S.btnPrimary, minHeight: '38px', fontSize: '13px', padding: '6px 12px' } : { ...S.btn, minHeight: '38px', fontSize: '13px', padding: '6px 12px' },
+                          onClick: () => pickDefaultModel(m)
+                        }, isDefault ? t('✓ 当前默认', '✓ Default') : t('设为默认', 'Set default')),
+                        h('button', {
+                          type: 'button',
+                          style: isExtra ? { ...S.chip(true), minHeight: '38px' } : { ...S.btn, minHeight: '38px', fontSize: '13px', padding: '6px 12px' },
+                          onClick: () => toggleExtraModel(m.id)
+                        }, isExtra ? t('✓ 已加入额外', '✓ In extra') : t('+ 额外模型', '+ Extra'))
+                      )
+                    );
+                  })
+                )
+              ) : null
+            ) : null,
+
+            form.protocol !== 'passthrough' ? h('div', { style: S.field },
+              h('div', { style: { ...S.row, justifyContent: 'space-between' } },
+                h('label', { style: S.label }, t('思考强度（可多选，供 DSH/子智能体选择）', 'Reasoning efforts')),
+                h('div', { style: S.row },
+                  h('button', {
+                    type: 'button',
+                    style: { ...S.btn, minHeight: '34px', padding: '4px 9px', fontSize: '12px' },
+                    onClick: () => setEffortPreset(COMMON_5_EFFORTS)
+                  }, t('常用5档', 'Common 5')),
+                  h('button', {
+                    type: 'button',
+                    style: { ...S.btn, minHeight: '34px', padding: '4px 9px', fontSize: '12px' },
+                    onClick: () => setEffortPreset(ALL_6_EFFORTS)
+                  }, t('全6档', 'All 6')),
+                  h('button', {
+                    type: 'button',
+                    style: { ...S.btn, minHeight: '34px', padding: '4px 9px', fontSize: '12px' },
+                    onClick: () => setEffortPreset([])
+                  }, t('清空', 'Clear'))
+                )
+              ),
+              h('div', { style: S.row },
+                ...EFFORT_OPTIONS.map((opt) => {
+                  const active = (form.reasoningEfforts || []).includes(opt.id);
+                  return h('button', {
+                    key: opt.id,
+                    type: 'button',
+                    style: S.chip(active),
+                    onClick: () => toggleEffort(opt.id)
+                  }, zh ? opt.zh : opt.en);
+                })
+              ),
+              (form.reasoningEfforts || []).length > 0 ? h('div', { style: S.grid2 },
+                h('div', { style: S.field },
+                  h('label', { style: S.label }, t('默认思考强度', 'Default effort')),
+                  h('select', {
+                    value: form.defaultReasoningEffort,
+                    style: S.input,
+                    onChange: (e) => updateField('defaultReasoningEffort', e.target.value)
+                  },
+                  h('option', { value: '' }, t('不指定（交给上游）', 'Unset (upstream default)')),
+                  ...(form.reasoningEfforts || []).map((id) => h('option', { key: id, value: id }, id)))
+                ),
+                h('div', { style: S.field },
+                  h('label', { style: S.label }, t('思考参数格式', 'Reasoning wire format')),
+                  h('select', {
+                    value: form.reasoningFormat,
+                    style: S.input,
+                    onChange: (e) => updateField('reasoningFormat', e.target.value)
+                  },
+                  h('option', { value: 'auto' }, t('auto（自动适配）', 'auto')),
+                  h('option', { value: 'openai-effort' }, 'openai-effort (reasoning_effort)'),
+                  h('option', { value: 'deepseek-thinking' }, 'deepseek-thinking (thinking.type)'),
+                  h('option', { value: 'anthropic-adaptive' }, 'anthropic-adaptive (output_config)'))
+                )
+              ) : null
+            ) : null,
 
             h('div', { style: S.grid2 },
               h('div', { style: S.field },
@@ -1301,6 +1672,14 @@ window.__ModuleLoader__.load({
                   onChange: (e) => setGwForm((p) => ({ ...p, autoPort: e.target.checked }))
                 }),
                 h('span', null, t('端口被占用时自动顺延（+1..+9）', 'Auto-pick next free port on conflict'))
+              ),
+              h('label', { style: S.checkboxRow },
+                h('input', {
+                  type: 'checkbox',
+                  checked: gwForm.autoAuthorizeSubagent,
+                  onChange: (e) => setGwForm((p) => ({ ...p, autoAuthorizeSubagent: e.target.checked }))
+                }),
+                h('span', null, t('自动授权 EasyProxy 模型给 DSH 子智能体', 'Auto-authorize EasyProxy models for DSH subagents'))
               ),
               h('div', { style: S.field },
                 h('label', { style: S.label }, t('网关访问令牌（可选）', 'Gateway token (optional)')),

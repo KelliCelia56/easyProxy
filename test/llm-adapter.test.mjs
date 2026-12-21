@@ -138,6 +138,81 @@ test('serializers preserve system, developer, tool turns cleanly', () => {
   assert.equal(ant.messages[2].content[0].type, 'tool_result');
 });
 
+test('serializers map reasoning efforts across all formats', () => {
+  const baseOpts = { messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] };
+
+  // OpenAI auto / openai-effort
+  const oaHigh = serializeOpenAiRequest({ ...baseOpts, reasoningEffort: 'high' }, 'gpt-x', { reasoningFormat: 'openai-effort' });
+  assert.equal(oaHigh.reasoning_effort, 'high');
+  const oaOff = serializeOpenAiRequest({ ...baseOpts, reasoningEffort: 'off' }, 'gpt-x', { reasoningFormat: 'auto' });
+  assert.equal(oaOff.reasoning_effort, undefined);
+
+  // OpenAI deepseek-thinking
+  const dsOn = serializeOpenAiRequest({ ...baseOpts, reasoningEffort: 'medium' }, 'ds-x', { reasoningFormat: 'deepseek-thinking' });
+  assert.deepEqual(dsOn.thinking, { type: 'enabled' });
+  const dsOff = serializeOpenAiRequest({ ...baseOpts, reasoningEffort: 'off' }, 'ds-x', { reasoningFormat: 'deepseek-thinking' });
+  assert.deepEqual(dsOff.thinking, { type: 'disabled' });
+
+  // OpenAI anthropic-adaptive
+  const oaAdapt = serializeOpenAiRequest({ ...baseOpts, reasoningEffort: 'xhigh' }, 'm', { reasoningFormat: 'anthropic-adaptive' });
+  assert.deepEqual(oaAdapt.thinking, { type: 'enabled' });
+  assert.deepEqual(oaAdapt.output_config, { effort: 'xhigh' });
+
+  // Anthropic auto (budget_tokens) + off + adaptive
+  const antAuto = serializeAnthropicRequest({ ...baseOpts, reasoningEffort: 'high' }, 'claude', { defaultMaxTokens: 8192 });
+  assert.deepEqual(antAuto.thinking, { type: 'enabled', budget_tokens: 7168 });
+  const antLowBudget = serializeAnthropicRequest({ ...baseOpts, reasoningEffort: 'high' }, 'claude', { defaultMaxTokens: 1024 });
+  assert.equal(antLowBudget.thinking.budget_tokens, 16384);
+  assert.equal(antLowBudget.max_tokens, 16384 + 2048);
+  const antOff = serializeAnthropicRequest({ ...baseOpts, reasoningEffort: 'off' }, 'claude');
+  assert.deepEqual(antOff.thinking, { type: 'disabled' });
+  const antAdapt = serializeAnthropicRequest({ ...baseOpts, reasoningEffort: 'max' }, 'claude', { reasoningFormat: 'anthropic-adaptive' });
+  assert.deepEqual(antAdapt.thinking, { type: 'enabled' });
+  assert.deepEqual(antAdapt.output_config, { effort: 'max' });
+});
+
+test('EasyProxyLlmAdapter exposes reasoning metadata only when configured', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'easyproxy-reason-'));
+  const configStore = new ConfigStore({ configPath: path.join(tmpDir, 'config.json') });
+  const rateLimiter = new RateLimiter();
+  const logBuffer = new RequestLogBuffer();
+  await configStore.load();
+  await configStore.upsertApi({
+    id: 'plain',
+    protocol: 'openai',
+    baseUrl: 'https://mock.local/v1',
+    model: 'm-plain'
+  });
+  await configStore.upsertApi({
+    id: 'think',
+    protocol: 'openai',
+    baseUrl: 'https://mock.local/v1',
+    model: 'm-think',
+    reasoningEfforts: ['max', 'off', 'high'],
+    defaultReasoningEffort: 'high',
+    reasoningFormat: 'openai-effort'
+  });
+  const adapter = new EasyProxyLlmAdapter({ configStore, rateLimiter, logBuffer });
+
+  try {
+    const plainInfo = await adapter.resolveModel(PROVIDER_ID, 'plain');
+    assert.equal(plainInfo.reasoning, undefined);
+
+    const thinkInfo = await adapter.resolveModel(PROVIDER_ID, 'think');
+    assert.deepEqual(thinkInfo.reasoning, {
+      efforts: [
+        { id: 'off', name: 'Off' },
+        { id: 'high', name: 'High' },
+        { id: 'max', name: 'Max' }
+      ],
+      defaultEffort: 'high'
+    });
+  } finally {
+    rateLimiter.dispose();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('EasyProxyLlmAdapter lists models, enforces rate limits, and maps HTTP errors', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'easyproxy-llm-'));
   const configStore = new ConfigStore({ configPath: path.join(tmpDir, 'config.json') });

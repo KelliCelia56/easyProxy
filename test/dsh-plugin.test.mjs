@@ -7,17 +7,71 @@ import vm from 'node:vm';
 import { mkdtemp, readFile, rm, access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import * as plugin from '../dsh-plugin/index.mjs';
+import { parseModelListing } from '../src/model-discovery.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 
-function createMockCordisContext({ useConnection = true, useWebServer = false } = {}) {
+function createMockCordisContext({
+  useConnection = true,
+  useWebServer = false,
+  useSettings = false,
+  initialSubagentSettings = { enabled: false, allowedModels: [] },
+  conflictOnce = false
+} = {}) {
   const disposers = [];
   const registeredRoutes = new Map();
   const webPrefixes = [];
   const registeredSkills = [];
   let llmRegistered = null;
   let llmReplaceCount = 0;
+  let settingsRev = 1;
+  let shouldConflict = conflictOnce;
+  const subagentState = {
+    enabled: Boolean(initialSubagentSettings.enabled),
+    allowedModels: (initialSubagentSettings.allowedModels || []).map((r) => ({ ...r }))
+  };
+  const settingsMutateCalls = [];
+
+  const settingsService = {
+    writable: true,
+    describe() {
+      return [{
+        ns: 'subagent-model-selection-settings',
+        autoGenerate: false,
+        schema: {},
+        value: {
+          enabled: subagentState.enabled,
+          allowedModels: subagentState.allowedModels.map((r) => ({ ...r }))
+        },
+        revision: settingsRev,
+        applies: 'live'
+      }];
+    },
+    async mutate(ns, ops, expectedRevision) {
+      if (ns !== 'subagent-model-selection-settings') throw new Error(`unexpected ns ${ns}`);
+      if (shouldConflict) {
+        shouldConflict = false;
+        settingsRev += 1;
+        const err = new Error('conflict');
+        err.code = 'SETTINGS_CONFLICT';
+        throw err;
+      }
+      if (expectedRevision !== undefined && expectedRevision !== settingsRev) {
+        const err = new Error(`conflict ${expectedRevision} vs ${settingsRev}`);
+        err.code = 'SETTINGS_CONFLICT';
+        throw err;
+      }
+      settingsMutateCalls.push({ ops, expectedRevision });
+      for (const op of ops) {
+        if (op.op === 'set' && op.path[0] === 'enabled') subagentState.enabled = Boolean(op.value);
+        if (op.op === 'set' && op.path[0] === 'allowedModels') {
+          subagentState.allowedModels = op.value.map((r) => ({ ...r }));
+        }
+      }
+      settingsRev += 1;
+    }
+  };
 
   const ctx = {
     logger: { info() {}, log() {}, warn() {}, error() {} },
@@ -28,8 +82,11 @@ function createMockCordisContext({ useConnection = true, useWebServer = false } 
     },
     get(name) {
       if (name === 'subagentModelSelection') {
-        return { allowedRoutes: () => [{ provider: 'easy-proxy', model: 'demo' }] };
+        return {
+          allowedRoutes: () => (subagentState.enabled ? subagentState.allowedModels.map((r) => ({ ...r })) : undefined)
+        };
       }
+      if (useSettings && name === 'settings') return settingsService;
       return undefined;
     },
     inject(deps, cb) {
@@ -61,6 +118,12 @@ function createMockCordisContext({ useConnection = true, useWebServer = false } 
               };
             }
           }
+        });
+      }
+      if (useSettings && deps.includes('settings')) {
+        cb({
+          ...ctx,
+          settings: settingsService
         });
       }
       if (useConnection && deps.includes('connection')) {
@@ -98,6 +161,8 @@ function createMockCordisContext({ useConnection = true, useWebServer = false } 
     registeredRoutes,
     webPrefixes,
     registeredSkills,
+    subagentState,
+    settingsMutateCalls,
     getLlm: () => llmRegistered,
     getLlmReplaceCount: () => llmReplaceCount,
     async dispose() {
@@ -144,7 +209,16 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
 
   assert.deepEqual(plugin.inject, [], 'top-level inject must stay empty');
 
-  const host = createMockCordisContext({ useConnection: true, useWebServer: false });
+  const host = createMockCordisContext({
+    useConnection: true,
+    useWebServer: false,
+    useSettings: true,
+    initialSubagentSettings: {
+      enabled: false,
+      allowedModels: [{ provider: 'o2a', model: 'deepseek-v4.1-flash-free' }]
+    },
+    conflictOnce: true
+  });
   plugin.apply(host.ctx, {
     enabled: true,
     host: '127.0.0.1',
@@ -155,7 +229,7 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
 
   try {
     // Wait a tick for async skill registration & gateway startup
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 60));
 
     assert.ok(host.getLlm(), 'llm adapter should register');
     assert.deepEqual(host.getLlm().providers, ['easy-proxy']);
@@ -186,11 +260,11 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
     assert.equal(st0.json.gateway.status, 'ready');
     assert.equal(st0.json.dsh.llmRegistered, true);
     assert.equal(st0.json.dsh.skillRegistered, true);
-    assert.deepEqual(st0.json.dsh.subagentSelection.allowedEasyProxyModels, ['demo']);
+    assert.equal(st0.json.dsh.subagentSelection.canAutoAuthorize, true);
 
     const replacesBefore = host.getLlmReplaceCount();
 
-    // Create API
+    // Create API with reasoning efforts
     const created = await callRoute('/api/easy-proxy/apis/save', 'POST', {
       id: 'demo',
       name: 'Demo API',
@@ -198,15 +272,41 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
       baseUrl: upstreamUrl,
       apiKey: 'sk-super-secret-1234',
       model: 'gpt-demo',
+      extraModels: ['gpt-mini'],
+      reasoningEfforts: ['off', 'high', 'max'],
+      defaultReasoningEffort: 'high',
       maxConcurrency: 2,
       rpm: 15
     });
     assert.equal(created.status, 201);
     assert.equal(created.json.api.hasApiKey, true);
     assert.equal(created.json.api.apiKey, undefined, 'raw apiKey must never leak');
+    assert.deepEqual(created.json.api.reasoningEfforts, ['off', 'high', 'max']);
+    assert.equal(created.json.api.defaultReasoningEffort, 'high');
     assert.ok(host.getLlmReplaceCount() > replacesBefore, 'llm registration should hot-reload');
 
-    // Update API without sending apiKey -> preserves existing key
+    // Wait for async settings auto-authorization (including 1x SETTINGS_CONFLICT retry)
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(host.subagentState.enabled, true, 'auto-auth must enable subagent model selection');
+    assert.deepEqual(host.subagentState.allowedModels, [
+      { provider: 'o2a', model: 'deepseek-v4.1-flash-free' },
+      { provider: 'easy-proxy', model: 'demo' },
+      { provider: 'easy-proxy', model: 'demo/gpt-mini' }
+    ]);
+
+    // Explicit one-click subagent auth endpoint is idempotent
+    const authRes = await callRoute('/api/easy-proxy/subagent-auth', 'POST', { enable: true });
+    assert.equal(authRes.status, 200);
+    assert.equal(authRes.json.result.synced, true);
+    assert.equal(authRes.json.result.changed, false);
+
+    // Discover models using stored apiKey via targetId
+    const disc = await callRoute('/api/easy-proxy/apis/discover', 'POST', { targetId: 'demo' });
+    assert.equal(disc.status, 200);
+    assert.equal(disc.json.count, 1);
+    assert.equal(disc.json.models[0].id, 'gpt-demo');
+
+    // Update API without sending apiKey -> preserves existing key & reasoning
     const updated = await callRoute('/api/easy-proxy/apis/save', 'POST', {
       targetId: 'demo',
       id: 'demo',
@@ -216,6 +316,7 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
     assert.equal(updated.status, 200);
     assert.equal(updated.json.api.hasApiKey, true);
     assert.equal(updated.json.api.rpm, 30);
+    assert.deepEqual(updated.json.api.reasoningEfforts, ['off', 'high', 'max']);
 
     // Probe connectivity
     const probe = await callRoute('/api/easy-proxy/apis/test', 'POST', { id: 'demo' });
@@ -226,13 +327,82 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
     const logs = await callRoute('/api/easy-proxy/logs', 'GET');
     assert.ok(logs.json.logs.length >= 1);
 
-    // Delete API
+    // Delete API -> prunes easy-proxy routes while preserving o2a
     const deleted = await callRoute('/api/easy-proxy/apis/delete', 'POST', { id: 'demo' });
     assert.equal(deleted.json.deleted, 'demo');
     assert.equal(deleted.json.config.apis.length, 0);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(host.subagentState.allowedModels, [
+      { provider: 'o2a', model: 'deepseek-v4.1-flash-free' }
+    ]);
   } finally {
     await host.dispose();
     await new Promise((r) => { upstream.close(r); upstream.closeAllConnections?.(); });
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseModelListing supports OpenAI array, object map, and Gemini listings', () => {
+  const oa = parseModelListing({
+    data: [{ id: 'gpt-4.1', display_name: 'GPT 4.1', context_length: 128000, max_tokens: 8192, input: ['text', 'image'] }]
+  });
+  assert.deepEqual(oa, [{
+    id: 'gpt-4.1',
+    name: 'GPT 4.1',
+    contextWindow: 128000,
+    maxTokens: 8192,
+    supportsImages: true
+  }]);
+
+  const mapFmt = parseModelListing({
+    models: {
+      'm-fast': { name: 'Fast', limit: { context: 64000, output: 4096 }, reasoning: true }
+    }
+  });
+  assert.deepEqual(mapFmt, [{
+    id: 'm-fast',
+    name: 'Fast',
+    contextWindow: 64000,
+    maxTokens: 4096,
+    supportsReasoning: true
+  }]);
+
+  const gemini = parseModelListing({
+    models: [
+      { name: 'models/gemini-2.5-pro', displayName: 'Gemini Pro', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1000000 },
+      { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] }
+    ]
+  });
+  assert.deepEqual(gemini, [{
+    id: 'gemini-2.5-pro',
+    name: 'Gemini Pro',
+    contextWindow: 1000000
+  }]);
+});
+
+test('subagent auto-auth disables subagent model selection when merged route list becomes empty', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'easyproxy-empty-auth-'));
+  const host = createMockCordisContext({
+    useConnection: true,
+    useSettings: true,
+    initialSubagentSettings: {
+      enabled: true,
+      allowedModels: [{ provider: 'easy-proxy', model: 'stale' }]
+    }
+  });
+  plugin.apply(host.ctx, {
+    enabled: true,
+    host: '127.0.0.1',
+    port: 0,
+    autoPort: false,
+    configPath: path.join(tmpDir, 'config.json')
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(host.subagentState.enabled, false);
+    assert.deepEqual(host.subagentState.allowedModels, []);
+  } finally {
+    await host.dispose();
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -262,6 +432,8 @@ test('dsh-plugin/client.js loads via __ModuleLoader__, uses relative API paths, 
   assert.doesNotMatch(source, /fetch\s*\(\s*['"]\/api\//, 'must not use root-absolute /api/ fetch paths');
   assert.doesNotMatch(source, /window\.confirm/, 'must not use window.confirm');
   assert.match(source, /'api\/easy-proxy\/status'/);
+  assert.match(source, /'api\/easy-proxy\/apis\/discover'/);
+  assert.match(source, /'api\/easy-proxy\/subagent-auth'/);
 
   let loaded = null;
   const sandbox = {

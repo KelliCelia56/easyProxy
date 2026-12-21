@@ -6,6 +6,8 @@ import { randomBytes } from 'node:crypto';
 export const API_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const VALID_PROTOCOLS = Object.freeze(['openai', 'anthropic', 'passthrough']);
 export const VALID_ON_LIMIT = Object.freeze(['queue', 'reject']);
+export const VALID_REASONING_EFFORTS = Object.freeze(['off', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const VALID_REASONING_FORMATS = Object.freeze(['auto', 'openai-effort', 'deepseek-thinking', 'anthropic-adaptive']);
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export const DEFAULT_GATEWAY = Object.freeze({
@@ -13,7 +15,8 @@ export const DEFAULT_GATEWAY = Object.freeze({
   host: '127.0.0.1',
   port: 18080,
   autoPort: true,
-  gatewayToken: ''
+  gatewayToken: '',
+  autoAuthorizeSubagent: true
 });
 
 export const DEFAULT_API_ENTRY = Object.freeze({
@@ -35,6 +38,9 @@ export const DEFAULT_API_ENTRY = Object.freeze({
   contextWindow: 128000,
   maxTokens: 8192,
   supportsImages: false,
+  reasoningEfforts: [],
+  defaultReasoningEffort: '',
+  reasoningFormat: 'auto',
   exposeToDsh: true,
   notes: '',
   extraHeaders: {}
@@ -139,6 +145,28 @@ function normalizeExtraModels(raw) {
     out.push(val);
   }
   return out;
+}
+
+function normalizeReasoningEfforts(raw) {
+  if (raw === undefined || raw === null || raw === '') return [];
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\r\n,]+/)
+      : null;
+  if (!items) throw createValidationError('reasoningEfforts must be an array of strings or comma-separated string');
+  const selected = new Set();
+  for (const item of items) {
+    const val = String(item ?? '').trim().toLowerCase();
+    if (!val) continue;
+    if (!VALID_REASONING_EFFORTS.includes(val)) {
+      throw createValidationError(
+        `Invalid reasoning effort "${val}". Valid values: ${VALID_REASONING_EFFORTS.join(', ')}`
+      );
+    }
+    selected.add(val);
+  }
+  return VALID_REASONING_EFFORTS.filter((effort) => selected.has(effort));
 }
 
 function normalizeExtraHeaders(raw) {
@@ -262,6 +290,45 @@ export function validateApiEntry(input, existing = null) {
     ? Boolean(input.supportsImages)
     : (existing?.supportsImages ?? false);
 
+  let reasoningEfforts = protocol === 'passthrough'
+    ? []
+    : (input.reasoningEfforts !== undefined
+        ? normalizeReasoningEfforts(input.reasoningEfforts)
+        : (existing?.reasoningEfforts ? normalizeReasoningEfforts(existing.reasoningEfforts) : []));
+
+  let defaultReasoningEffort = protocol === 'passthrough'
+    ? ''
+    : (input.defaultReasoningEffort !== undefined
+        ? String(input.defaultReasoningEffort ?? '').trim().toLowerCase()
+        : (existing?.defaultReasoningEffort ? String(existing.defaultReasoningEffort).trim().toLowerCase() : ''));
+
+  if (defaultReasoningEffort) {
+    if (!VALID_REASONING_EFFORTS.includes(defaultReasoningEffort)) {
+      throw createValidationError(
+        `Invalid defaultReasoningEffort "${defaultReasoningEffort}". Valid values: ${VALID_REASONING_EFFORTS.join(', ')}`
+      );
+    }
+    if (reasoningEfforts.length === 0) {
+      defaultReasoningEffort = '';
+    } else if (!reasoningEfforts.includes(defaultReasoningEffort)) {
+      if (input.defaultReasoningEffort !== undefined) {
+        throw createValidationError(
+          `defaultReasoningEffort "${defaultReasoningEffort}" must be included in reasoningEfforts (${reasoningEfforts.join(', ')})`
+        );
+      }
+      defaultReasoningEffort = '';
+    }
+  }
+
+  const reasoningFormat = input.reasoningFormat !== undefined
+    ? String(input.reasoningFormat ?? 'auto').trim().toLowerCase()
+    : (existing?.reasoningFormat ?? 'auto');
+  if (!VALID_REASONING_FORMATS.includes(reasoningFormat)) {
+    throw createValidationError(
+      `reasoningFormat must be one of: ${VALID_REASONING_FORMATS.join(', ')}`
+    );
+  }
+
   const defaultExpose = protocol !== 'passthrough';
   const exposeToDsh = input.exposeToDsh !== undefined
     ? (protocol === 'passthrough' ? false : Boolean(input.exposeToDsh))
@@ -294,6 +361,9 @@ export function validateApiEntry(input, existing = null) {
     contextWindow,
     maxTokens,
     supportsImages,
+    reasoningEfforts,
+    defaultReasoningEffort,
+    reasoningFormat,
     exposeToDsh,
     notes,
     extraHeaders
@@ -310,6 +380,9 @@ export function normalizeGateway(input, existing = DEFAULT_GATEWAY) {
     : (existing.host || '127.0.0.1');
   const port = toInt(input.port, existing.port ?? 18080, { min: 0, max: 65535, label: 'gateway.port' });
   const autoPort = input.autoPort !== undefined ? Boolean(input.autoPort) : (existing.autoPort ?? true);
+  const autoAuthorizeSubagent = input.autoAuthorizeSubagent !== undefined
+    ? Boolean(input.autoAuthorizeSubagent)
+    : (existing.autoAuthorizeSubagent ?? true);
 
   let gatewayToken;
   if (input.clearGatewayToken === true) {
@@ -323,7 +396,7 @@ export function normalizeGateway(input, existing = DEFAULT_GATEWAY) {
     gatewayToken = existing.gatewayToken ?? '';
   }
 
-  return { enabled, host, port, autoPort, gatewayToken };
+  return { enabled, host, port, autoPort, gatewayToken, autoAuthorizeSubagent };
 }
 
 export function normalizeConfig(raw) {
@@ -351,6 +424,7 @@ function publicApiEntry(api) {
   return {
     ...rest,
     extraModels: [...api.extraModels],
+    reasoningEfforts: [...(api.reasoningEfforts ?? [])],
     extraHeaders: { ...api.extraHeaders },
     hasApiKey: apiKey.length > 0,
     apiKeyPreview: maskApiKey(apiKey)
@@ -364,6 +438,7 @@ function cloneConfig(config) {
     apis: config.apis.map((api) => ({
       ...api,
       extraModels: [...api.extraModels],
+      reasoningEfforts: [...(api.reasoningEfforts ?? [])],
       extraHeaders: { ...api.extraHeaders }
     }))
   };
@@ -418,6 +493,7 @@ export class ConfigStore {
     return {
       ...api,
       extraModels: [...api.extraModels],
+      reasoningEfforts: [...(api.reasoningEfforts ?? [])],
       extraHeaders: { ...api.extraHeaders }
     };
   }

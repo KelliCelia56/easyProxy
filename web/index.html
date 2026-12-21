@@ -99,6 +99,14 @@
     .banner.warn { border-color: var(--warn); color: var(--warn); }
     .check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 14px; }
     .check input { width: 20px; min-height: 20px; }
+    .chip {
+      min-height: 40px; padding: 6px 12px; border-radius: 999px; font-size: 13px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer;
+    }
+    .chip.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    .discover-box { border: 1px solid var(--border); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; background: var(--bg); }
+    .discover-list { max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .discover-item { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--card); display: flex; flex-direction: column; gap: 6px; }
     .hidden { display: none !important; }
     .log { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
   </style>
@@ -159,6 +167,35 @@
         <div class="field">
           <label>API Key（编辑留空保留原值）</label>
           <input id="fApiKey" class="mono" type="password" placeholder="sk-..." autocomplete="off" />
+        </div>
+        <div class="field">
+          <div class="row" style="justify-content:space-between;">
+            <label>上游模型列表</label>
+            <button type="button" id="discoverBtn" style="min-height:38px;padding:6px 12px;font-size:13px;">获取模型列表</button>
+          </div>
+          <div id="discoverWrap" class="discover-box hidden">
+            <input id="discoverFilter" placeholder="搜索模型 ID 或名称…" autocapitalize="none" />
+            <div id="discoverList" class="discover-list"></div>
+          </div>
+        </div>
+        <div class="field">
+          <label>思考强度（可多选）</label>
+          <div id="effortChips" class="row"></div>
+          <div class="grid2">
+            <div class="field">
+              <label>默认思考强度</label>
+              <select id="fDefaultEffort"><option value="">不指定</option></select>
+            </div>
+            <div class="field">
+              <label>思考参数格式</label>
+              <select id="fReasoningFormat">
+                <option value="auto">auto</option>
+                <option value="openai-effort">openai-effort</option>
+                <option value="deepseek-thinking">deepseek-thinking</option>
+                <option value="anthropic-adaptive">anthropic-adaptive</option>
+              </select>
+            </div>
+          </div>
         </div>
         <div class="grid2">
           <div class="field">
@@ -226,13 +263,17 @@
       toggleApi: 'api/easy-proxy/apis/toggle',
       deleteApi: 'api/easy-proxy/apis/delete',
       testApi: 'api/easy-proxy/apis/test',
+      discover: 'api/easy-proxy/apis/discover',
       logs: 'api/easy-proxy/logs',
       resetStats: 'api/easy-proxy/stats/reset'
     };
+    const ALL_EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
     let editingTargetId = null;
     let lastStatus = null;
     let lastConfig = null;
     let confirmDelete = null;
+    let selectedEfforts = [];
+    let discoveredModels = [];
 
     const $ = (id) => document.getElementById(id);
     function showNotice(text, tone = 'ok') {
@@ -275,7 +316,84 @@
       $('fOnLimit').value = 'queue';
       $('fAuthHeader').value = 'auto';
       $('fExtraModels').value = '';
+      selectedEfforts = [];
+      $('fDefaultEffort').value = '';
+      $('fReasoningFormat').value = 'auto';
+      discoveredModels = [];
+      $('discoverWrap').classList.add('hidden');
+      renderEfforts();
     }
+    function renderEfforts() {
+      $('effortChips').innerHTML = ALL_EFFORTS.map((id) =>
+        '<button type="button" class="chip ' + (selectedEfforts.includes(id) ? 'active' : '') + '" data-effort="' + id + '">' + id + '</button>'
+      ).join('');
+      const prev = $('fDefaultEffort').value;
+      $('fDefaultEffort').innerHTML = '<option value="">不指定</option>' + selectedEfforts.map((id) =>
+        '<option value="' + id + '">' + id + '</option>'
+      ).join('');
+      $('fDefaultEffort').value = selectedEfforts.includes(prev) ? prev : '';
+    }
+    function renderDiscovered() {
+      const q = $('discoverFilter').value.trim().toLowerCase();
+      const filtered = discoveredModels.filter((m) => !q || m.id.toLowerCase().includes(q) || String(m.name || '').toLowerCase().includes(q));
+      const extras = $('fExtraModels').value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+      $('discoverList').innerHTML = filtered.slice(0, 80).map((m) =>
+        '<div class="discover-item"><div class="mono" style="font-size:13px;font-weight:600;overflow-wrap:anywhere;">' + esc(m.id) + '</div>' +
+        '<div class="row">' +
+        '<button type="button" data-pick-default="' + esc(m.id) + '" style="min-height:36px;padding:4px 10px;font-size:12px;">设为默认</button>' +
+        '<button type="button" data-toggle-extra="' + esc(m.id) + '" style="min-height:36px;padding:4px 10px;font-size:12px;">' + (extras.includes(m.id) ? '✓ 已加入额外' : '+ 额外模型') + '</button>' +
+        '</div></div>'
+      ).join('');
+    }
+    $('effortChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-effort]');
+      if (!btn) return;
+      const id = btn.dataset.effort;
+      const set = new Set(selectedEfforts);
+      if (set.has(id)) set.delete(id); else set.add(id);
+      selectedEfforts = ALL_EFFORTS.filter((x) => set.has(x));
+      renderEfforts();
+    });
+    $('discoverBtn').addEventListener('click', async () => {
+      try {
+        $('discoverBtn').disabled = true;
+        const r = await apiJson(API.discover, {
+          method: 'POST',
+          body: JSON.stringify({
+            targetId: editingTargetId,
+            baseUrl: $('fBaseUrl').value.trim(),
+            protocol: $('fProtocol').value,
+            authHeader: $('fAuthHeader').value.trim() || 'auto',
+            apiKey: $('fApiKey').value
+          })
+        });
+        discoveredModels = r.models || [];
+        $('discoverWrap').classList.remove('hidden');
+        renderDiscovered();
+        showNotice('获取到 ' + discoveredModels.length + ' 个模型');
+      } catch (err) {
+        showNotice(err.message, 'err');
+      } finally {
+        $('discoverBtn').disabled = false;
+      }
+    });
+    $('discoverFilter').addEventListener('input', renderDiscovered);
+    $('discoverList').addEventListener('click', (e) => {
+      const def = e.target.closest('button[data-pick-default]');
+      if (def) {
+        $('fModel').value = def.dataset.pickDefault;
+        renderDiscovered();
+        return;
+      }
+      const ext = e.target.closest('button[data-toggle-extra]');
+      if (ext) {
+        const items = $('fExtraModels').value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+        const i = items.indexOf(ext.dataset.toggleExtra);
+        if (i >= 0) items.splice(i, 1); else items.push(ext.dataset.toggleExtra);
+        $('fExtraModels').value = items.join(', ');
+        renderDiscovered();
+      }
+    });
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
     }
@@ -340,6 +458,11 @@
           $('fOnLimit').value = api.onLimit || 'queue';
           $('fAuthHeader').value = api.authHeader || 'auto';
           $('fExtraModels').value = (api.extraModels || []).join(', ');
+          selectedEfforts = Array.isArray(api.reasoningEfforts) ? [...api.reasoningEfforts] : [];
+          $('fReasoningFormat').value = api.reasoningFormat || 'auto';
+          renderEfforts();
+          $('fDefaultEffort').value = api.defaultReasoningEffort || '';
+          $('discoverWrap').classList.add('hidden');
           switchTab('form');
         } else if (act === 'del') {
           confirmDelete = id; renderApis();
@@ -370,7 +493,10 @@
           rpm: Number($('fRpm').value),
           onLimit: $('fOnLimit').value,
           authHeader: $('fAuthHeader').value.trim() || 'auto',
-          extraModels: $('fExtraModels').value
+          extraModels: $('fExtraModels').value,
+          reasoningEfforts: selectedEfforts,
+          defaultReasoningEffort: $('fDefaultEffort').value,
+          reasoningFormat: $('fReasoningFormat').value
         };
         const r = await apiJson(API.saveApi, { method: 'POST', body: JSON.stringify(body) });
         lastConfig = r.config; lastStatus = r.status;
@@ -434,6 +560,7 @@
         ).join('');
       } catch {}
     }
+    renderEfforts();
     refreshStatus(true);
     setInterval(() => refreshStatus(false), 2000);
   </script>

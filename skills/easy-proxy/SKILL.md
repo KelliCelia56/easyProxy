@@ -1,6 +1,6 @@
 ---
 name: easy-proxy
-description: "通过 EasyProxy 受限并发与 RPM 网关（provider: easy-proxy）委派子代理执行任务：主代理先写完整自包含的详细提示词，指定 easy-proxy 模型路由，并强制子代理禁用工具调用、在一轮回复内直接给出完整结果（自动继承 DSH 预设提示词注入）。"
+description: "通过 EasyProxy 受限并发与 RPM 网关（provider: easy-proxy）委派子代理执行任务：主代理先写完整自包含的详细提示词，指定 easy-proxy 模型路由（及可选思考强度），并强制子代理禁用工具调用、在一轮回复内直接给出完整结果（自动继承 DSH 预设提示词注入）。"
 ---
 
 # EasyProxy 单轮子代理调用规范
@@ -9,13 +9,14 @@ description: "通过 EasyProxy 受限并发与 RPM 网关（provider: easy-proxy
 
 ## 执行步骤
 
-### 1. 确认目标路由（不猜测、不私自换模型）
+### 1. 确认目标路由与思考强度（不猜测、不私自换模型）
 
 - 若工具列表中存在 `list_subagent_models`，先调用 `list_subagent_models(provider="easy-proxy")` 查看当前已授权的子代理路由。
+- 如用户指定了模型且需要确认可用的思考强度，再调用 `list_subagent_models(provider="easy-proxy", model="<路由 ID>")` 查看支持的 `reasoning_effort` 选项。
 - 若用户未指定具体模型且存在多个可用路由，向用户简要确认要使用哪一个 `easy-proxy/<model>`。
 - **权限门禁处理**：若 `list_subagent_models` 未列出 `easy-proxy`，或调用 `subagent` 返回 `MODEL_SELECTION_DISABLED` / `MODEL_ROUTE_NOT_ALLOWED`：
   - **立即停止**，不要偷偷改用其他未限流模型替代。
-  - 明确提示用户前往 DSH **设置 → 子代理模型选择** 开启子代理模型选择，并勾选允许 `easy-proxy/<model>`（也可在侧栏 **EasyProxy** 面板查看已暴露的模型 ID 与授权状态）。
+  - 明确提示用户在侧栏 **EasyProxy** 面板点击 **「一键授权给子智能体」**（或在 **网关与日志** 中开启 **自动授权 EasyProxy 模型给 DSH 子智能体**）；也可以手动在 DSH **插件 → 子智能体 → 模型选择** 中开启「允许 Agent 为子智能体选择模型」并勾选 `easy-proxy/<model>`。
 
 ### 2. 主代理先完成全部前置工作并写出详细、自包含的提示词
 
@@ -50,7 +51,8 @@ description: "通过 EasyProxy 受限并发与 RPM 网关（provider: easy-proxy
 使用以下参数调用一次 `subagent`（避免无意义的并发轰炸）：
 
 - `provider`: `"easy-proxy"`
-- `model`: `"<路由 ID>"`（例如 `"my-api"` 或 `"my-api/gpt-4.1"`，与 `list_subagent_models` 一致）
+- `model`: `"<路由 ID>"`（例如 `"o2a-test"` 或 `"my-api/gpt-4.1"`，与 `list_subagent_models` 一致）
+- `reasoning_effort`: （可选）当用户指定且 `list_subagent_models` 显示该模型支持时传入；未指定则省略，使用 EasyProxy 中配置的默认思考强度。
 - `description`: 简短中文/英文任务标签（3–5 个词）
 - `prompt`: 第 2 步组装好的完整自包含提示词（末尾**必须**保留“单轮执行铁律”）
 - 除非用户明确要求并行且确认 API 的并发/RPM 配额足够，否则一次只发起 1 个委派。
@@ -58,7 +60,7 @@ description: "通过 EasyProxy 受限并发与 RPM 网关（provider: easy-proxy
 ### 4. 被动等待并汇总结果
 
 - 发起 `subagent` 后结束当前回合，等待系统自动推送完成通知；**不要**轮询或 sleep。
-- 收到子代理回复后，向用户转达或整合结果，并说明实际使用的路由 `easy-proxy/<model>`。
+- 收到子代理回复后，向用户转达或整合结果，并说明实际使用的路由 `easy-proxy/<model>`（及若指定的 `reasoning_effort`）。
 - 若遇到 `RATE_LIMIT` / 排队超时（`QUEUE_TIMEOUT`） / 队列已满（`QUEUE_FULL`）或上游错误：
   - 如实说明原因，不要盲目死循环重试。
   - 可提示用户在侧栏 **EasyProxy** 面板检查当前并发数、RPM 窗口、队列超时或实时日志。

@@ -37,20 +37,25 @@ https://github.com/KelliCelia56/easyProxy
 安装后，在 DSH 左侧导航栏打开 **EasyProxy**（手机端通过 DSH Web / DSH-Mobile 同样可直接打开）：
 
 1. 切换到 **＋ 新增**，可点击快速模板（OpenAI 兼容 / Anthropic 兼容 / 本地反代 / 通用 HTTP 透传）。
-2. 填写 **ID**（唯一标识，如 `my-gpt`）、**上游 Base URL**、**API Key**、**默认上游模型**。
-3. 设置 **最大并发数**、**RPM**（`0` 表示不限）与 **超限策略**（默认排队等待，可切为立即返回 `429`）。
-4. 保存后立即生效，API 列表页实时显示并发、RPM、排队数和最近恢复倒计时；编辑时 API Key 留空会保留原值，配置文件默认保存在 `~/.dsh/easy-proxy/config.json`（可通过 `EASY_PROXY_CONFIG` 环境变量覆盖）。
+2. 填写 **ID**（唯一标识，如 `my-gpt`）、**上游 Base URL**、**API Key**。
+3. 点击 **「获取模型列表」** 自动拉取上游可用模型（支持 OpenAI/Anthropic `data[]`、网关对象映射与 Gemini 格式），搜索后可一键「设为默认」或加入「额外模型」（自动填充上下文/max_tokens/图片能力）。
+4. 按需勾选 **思考强度**（`off` / `low` / `medium` / `high` / `xhigh` / `max`）并设置 **默认思考强度** 与参数格式（默认 `auto`；高级设置中可切换 `openai-effort`、`deepseek-thinking`、`anthropic-adaptive`）。
+5. 设置 **最大并发数**、**RPM**（`0` 表示不限）与 **超限策略**（默认排队等待，可切为立即返回 `429`）。
+6. 保存后立即生效，API 列表页实时显示并发、RPM、排队数和最近恢复倒计时；编辑时 API Key 留空会保留原值，配置文件默认保存在 `~/.dsh/easy-proxy/config.json`（可通过 `EASY_PROXY_CONFIG` 环境变量覆盖）。
 
 ---
 
 ## 三、在 DSH 中使用 `/easy-proxy` 单轮子代理 Skill（吃预设提示词注入）
 
-1. 打开 DSH **设置 → 子代理模型选择**，开启子代理模型选择，并勾选允许 `easy-proxy/<你的API-ID>`（以及需要使用的额外模型 `easy-proxy/<id>/<model>`）。
+1. **自动授权（v0.2.0 默认开启）**：EasyProxy 会通过 DSH `ctx.settings` 自动把已暴露的模型实时写入 `subagent-model-selection-settings`（保留其他提供方已勾选的路由，无需重启）。
+   - 如果此前关闭了该开关或使用旧版环境，可在侧栏 **EasyProxy** 面板顶部点击 **「一键授权给子智能体」**；
+   - 或手动前往 DSH **插件 → 子智能体 → 模型选择**，开启「允许 Agent 为子智能体选择模型」并勾选 `easy-proxy/<你的API-ID>`。
 2. 在对话中使用 `/easy-proxy`（或在描述中要求通过 EasyProxy 调用某 API）。
 3. 主代理会按内置 `skills/easy-proxy/SKILL.md` 规范：
+   - 查询 `list_subagent_models(provider="easy-proxy")` 确认路由与可选思考强度；
    - 先完成全部前置读取与整理；
    - 写出完整、自包含、足够详细的提示词；
-   - 调用 `subagent` 指定 `provider: "easy-proxy"` 与 `model: "<id>"`；
+   - 调用 `subagent` 指定 `provider: "easy-proxy"` 与 `model: "<id>"`（按需传 `reasoning_effort`）；
    - 约束子代理严禁多余工具调用、在一轮回复内直接输出完整结果（同时自动继承 DSH 自身的预设提示词注入，仅消耗 1 次 RPM）。
 
 ---

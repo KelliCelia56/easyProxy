@@ -5,6 +5,38 @@ import { parseSseStream } from './sse-parser.mjs';
 
 export const PROVIDER_ID = 'easy-proxy';
 
+export const EFFORT_LABELS = Object.freeze({
+  off: 'Off',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max'
+});
+
+export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+  max: 32768
+});
+
+export function buildReasoningMetadata(api) {
+  const efforts = Array.isArray(api?.reasoningEfforts) ? api.reasoningEfforts.filter(Boolean) : [];
+  if (efforts.length === 0) return undefined;
+  const defaultEffort = typeof api?.defaultReasoningEffort === 'string' && efforts.includes(api.defaultReasoningEffort)
+    ? api.defaultReasoningEffort
+    : undefined;
+  return {
+    efforts: efforts.map((id) => ({
+      id,
+      name: EFFORT_LABELS[id] || id
+    })),
+    ...(defaultEffort ? { defaultEffort } : {})
+  };
+}
+
 class FallbackLlmError extends Error {
   constructor(message, code = 'UNKNOWN') {
     super(message);
@@ -98,7 +130,9 @@ export function serializeOpenAiRequest(options, model, {
   supportsImages = false,
   resolveAttachmentDataUrl = null,
   stream = true,
-  defaultMaxTokens
+  defaultMaxTokens,
+  defaultReasoningEffort = '',
+  reasoningFormat = 'auto'
 } = {}) {
   const messages = [];
   if (typeof options.system === 'string' && options.system.trim()) {
@@ -184,6 +218,21 @@ export function serializeOpenAiRequest(options, model, {
       }
     }));
   }
+  const effort = String(options.reasoningEffort || defaultReasoningEffort || '').trim().toLowerCase();
+  if (effort) {
+    const fmt = String(reasoningFormat || 'auto').toLowerCase();
+    if (fmt === 'deepseek-thinking') {
+      body.thinking = { type: effort === 'off' ? 'disabled' : 'enabled' };
+    } else if (fmt === 'anthropic-adaptive') {
+      body.thinking = { type: effort === 'off' ? 'disabled' : 'enabled' };
+      if (effort !== 'off') {
+        body.output_config = { effort };
+      }
+    } else if (effort !== 'off') {
+      // 'auto' and 'openai-effort': omit reasoning_effort when 'off' (matches DSH pi-ai off: null).
+      body.reasoning_effort = effort;
+    }
+  }
   return body;
 }
 
@@ -191,7 +240,9 @@ export function serializeAnthropicRequest(options, model, {
   supportsImages = false,
   resolveAttachmentDataUrl = null,
   stream = true,
-  defaultMaxTokens = 8192
+  defaultMaxTokens = 8192,
+  defaultReasoningEffort = '',
+  reasoningFormat = 'auto'
 } = {}) {
   const systemParts = [];
   if (typeof options.system === 'string' && options.system.trim()) {
@@ -290,6 +341,26 @@ export function serializeAnthropicRequest(options, model, {
       description: tool.description ?? '',
       input_schema: tool.parameters ?? { type: 'object', properties: {} }
     }));
+  }
+  const effort = String(options.reasoningEffort || defaultReasoningEffort || '').trim().toLowerCase();
+  if (effort) {
+    const fmt = String(reasoningFormat || 'auto').toLowerCase();
+    if (effort === 'off') {
+      body.thinking = { type: 'disabled' };
+    } else if (fmt === 'anthropic-adaptive' || fmt === 'deepseek-thinking') {
+      body.thinking = { type: 'enabled' };
+      body.output_config = { effort };
+    } else {
+      let budget = ANTHROPIC_THINKING_BUDGETS[effort] ?? 8192;
+      if (body.max_tokens > 2048) {
+        if (body.max_tokens <= budget + 1024) {
+          budget = Math.max(1024, body.max_tokens - 1024);
+        }
+      } else {
+        body.max_tokens = budget + 2048;
+      }
+      body.thinking = { type: 'enabled', budget_tokens: budget };
+    }
   }
   return body;
 }
@@ -812,6 +883,7 @@ export class EasyProxyLlmAdapter {
     const { api, displayName } = route;
     const contextWindow = Math.max(1024, Math.trunc(Number(api.contextWindow || 128000)));
     const defaultMaxTokens = Math.max(1, Math.trunc(Number(api.maxTokens || 8192)));
+    const reasoning = buildReasoningMetadata(api);
     return {
       provider,
       id: model,
@@ -819,7 +891,8 @@ export class EasyProxyLlmAdapter {
       description: buildModelDescription(api),
       inputModalities: api.supportsImages ? ['text', 'image'] : ['text'],
       context: { contextWindow },
-      defaultMaxTokens
+      defaultMaxTokens,
+      ...(reasoning ? { reasoning } : {})
     };
   }
 
@@ -833,8 +906,10 @@ export class EasyProxyLlmAdapter {
     const apiSnapshot = {
       ...route.api,
       extraModels: [...route.api.extraModels],
+      reasoningEfforts: [...(route.api.reasoningEfforts ?? [])],
       extraHeaders: { ...route.api.extraHeaders }
     };
+    const reasoning = buildReasoningMetadata(apiSnapshot);
     const modelInfo = {
       provider,
       id: model,
@@ -842,7 +917,8 @@ export class EasyProxyLlmAdapter {
       description: buildModelDescription(apiSnapshot),
       inputModalities: apiSnapshot.supportsImages ? ['text', 'image'] : ['text'],
       context: { contextWindow: Math.max(1024, Math.trunc(Number(apiSnapshot.contextWindow || 128000))) },
-      defaultMaxTokens: Math.max(1, Math.trunc(Number(apiSnapshot.maxTokens || 8192)))
+      defaultMaxTokens: Math.max(1, Math.trunc(Number(apiSnapshot.maxTokens || 8192))),
+      ...(reasoning ? { reasoning } : {})
     };
     return {
       model: modelInfo,
@@ -917,13 +993,17 @@ export class EasyProxyLlmAdapter {
             supportsImages: api.supportsImages,
             resolveAttachmentDataUrl: this.resolveAttachmentDataUrl,
             stream: true,
-            defaultMaxTokens: api.maxTokens
+            defaultMaxTokens: api.maxTokens,
+            defaultReasoningEffort: api.defaultReasoningEffort,
+            reasoningFormat: api.reasoningFormat
           })
         : serializeOpenAiRequest(options, upstreamModel, {
             supportsImages: api.supportsImages,
             resolveAttachmentDataUrl: this.resolveAttachmentDataUrl,
             stream: true,
-            defaultMaxTokens: api.maxTokens
+            defaultMaxTokens: api.maxTokens,
+            defaultReasoningEffort: api.defaultReasoningEffort,
+            reasoningFormat: api.reasoningFormat
           });
 
       let response;

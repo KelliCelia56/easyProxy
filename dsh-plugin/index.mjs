@@ -11,6 +11,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const SKILL_DIR = path.join(ROOT, 'skills', 'easy-proxy');
 const SKILL_FILE = path.join(SKILL_DIR, 'SKILL.md');
+const SUBAGENT_SETTINGS_NS = 'subagent-model-selection-settings';
 
 export const name = 'easy-proxy';
 // Keep top-level inject empty so optional DSH services (llm, skills, connection, webServer)
@@ -156,21 +157,24 @@ export function apply(ctx, config = {}) {
   const logBuffer = new RequestLogBuffer({ maxEntries: 100 });
 
   const state = {
-    version: '0.1.0',
+    version: '0.2.0',
     gatewayStatus: 'starting',
     gatewayHandle: null,
     gatewayError: null,
     llmRegistered: false,
     skillRegistered: false,
     connectionRoutesActive: false,
+    lastAuthError: null,
     disposed: false,
     loaded: false
   };
 
   let initPromise = null;
   let restartChain = Promise.resolve();
+  let authSyncChain = Promise.resolve();
   let llmHandle = null;
   let adapter = null;
+  let liveSettings = null;
 
   const getGatewayState = () => {
     if (state.gatewayStatus === 'ready' && state.gatewayHandle) {
@@ -191,6 +195,27 @@ export function apply(ctx, config = {}) {
     };
   };
 
+  const getExposedEasyProxyModels = () => {
+    const out = [];
+    const seen = new Set();
+    for (const api of configStore.getConfig().apis) {
+      if (!api.enabled || api.exposeToDsh === false) continue;
+      if (api.protocol !== 'openai' && api.protocol !== 'anthropic') continue;
+      if (!seen.has(api.id)) {
+        seen.add(api.id);
+        out.push(api.id);
+      }
+      for (const extra of api.extraModels) {
+        const combo = `${api.id}/${extra}`;
+        if (extra && !seen.has(combo)) {
+          seen.add(combo);
+          out.push(combo);
+        }
+      }
+    }
+    return out;
+  };
+
   const getDshState = () => {
     const subSelection = getOptionalService(ctx, 'subagentModelSelection');
     let subagentSelection = null;
@@ -205,13 +230,27 @@ export function apply(ctx, config = {}) {
         subagentSelection = {
           available: true,
           enabled: routes !== undefined,
-          allowedEasyProxyModels: allowed
+          allowedEasyProxyModels: allowed,
+          canAutoAuthorize: Boolean(liveSettings && liveSettings.writable),
+          lastAuthError: state.lastAuthError
         };
-      } catch {
-        subagentSelection = { available: true, enabled: false, allowedEasyProxyModels: [] };
+      } catch (err) {
+        subagentSelection = {
+          available: true,
+          enabled: false,
+          allowedEasyProxyModels: [],
+          canAutoAuthorize: Boolean(liveSettings && liveSettings.writable),
+          lastAuthError: state.lastAuthError || (err?.message || String(err))
+        };
       }
     } else {
-      subagentSelection = { available: false, enabled: false, allowedEasyProxyModels: [] };
+      subagentSelection = {
+        available: false,
+        enabled: false,
+        allowedEasyProxyModels: [],
+        canAutoAuthorize: Boolean(liveSettings && liveSettings.writable),
+        lastAuthError: state.lastAuthError
+      };
     }
     return {
       llmRegistered: state.llmRegistered,
@@ -219,6 +258,124 @@ export function apply(ctx, config = {}) {
       subagentSelection
     };
   };
+
+  function routeListEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i].provider !== b[i].provider || a[i].model !== b[i].model) return false;
+    }
+    return true;
+  }
+
+  async function syncSubagentAuthorizationOnce({ forceEnable = false } = {}) {
+    if (state.disposed) return { synced: false, reason: 'disposed' };
+    const settings = liveSettings ?? getOptionalService(ctx, 'settings');
+    if (!settings || typeof settings.describe !== 'function' || typeof settings.mutate !== 'function') {
+      return { synced: false, reason: 'settings-unavailable' };
+    }
+    if (!settings.writable) {
+      return { synced: false, reason: 'settings-readonly' };
+    }
+    const descriptors = settings.describe();
+    const desc = Array.isArray(descriptors) ? descriptors.find((d) => d && d.ns === SUBAGENT_SETTINGS_NS) : undefined;
+    if (!desc) {
+      return { synced: false, reason: 'namespace-unavailable' };
+    }
+
+    const currentEnabled = Boolean(desc.value?.enabled);
+    const currentAllowed = Array.isArray(desc.value?.allowedModels)
+      ? desc.value.allowedModels
+          .filter((r) => r && typeof r.provider === 'string' && typeof r.model === 'string' && r.provider && r.model)
+          .map((r) => ({ provider: r.provider, model: r.model }))
+      : [];
+
+    const preserved = [];
+    const seen = new Set();
+    for (const r of currentAllowed) {
+      if (r.provider === PROVIDER_ID) continue;
+      const key = `${r.provider}\0${r.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      preserved.push(r);
+    }
+
+    const easyModels = getExposedEasyProxyModels();
+    const merged = [...preserved];
+    for (const model of easyModels) {
+      const key = `${PROVIDER_ID}\0${model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ provider: PROVIDER_ID, model });
+    }
+
+    if (merged.length === 0) {
+      if (!currentEnabled && currentAllowed.length === 0) {
+        state.lastAuthError = null;
+        return { synced: true, changed: false, enabled: false, allowedCount: 0, easyProxyModels: [] };
+      }
+      await settings.mutate(
+        SUBAGENT_SETTINGS_NS,
+        [
+          { op: 'set', path: ['enabled'], value: false },
+          { op: 'set', path: ['allowedModels'], value: [] }
+        ],
+        desc.revision
+      );
+      state.lastAuthError = null;
+      return { synced: true, changed: true, enabled: false, allowedCount: 0, easyProxyModels: [] };
+    }
+
+    const autoEnabled = configStore.getGateway().autoAuthorizeSubagent !== false;
+    const nextEnabled = forceEnable || autoEnabled || currentEnabled;
+    if (!nextEnabled && routeListEqual(merged, currentAllowed)) {
+      state.lastAuthError = null;
+      return { synced: true, changed: false, enabled: false, allowedCount: merged.length, easyProxyModels: easyModels };
+    }
+    if (nextEnabled === currentEnabled && routeListEqual(merged, currentAllowed)) {
+      state.lastAuthError = null;
+      return { synced: true, changed: false, enabled: nextEnabled, allowedCount: merged.length, easyProxyModels: easyModels };
+    }
+
+    await settings.mutate(
+      SUBAGENT_SETTINGS_NS,
+      [
+        { op: 'set', path: ['enabled'], value: nextEnabled },
+        { op: 'set', path: ['allowedModels'], value: merged }
+      ],
+      desc.revision
+    );
+    state.lastAuthError = null;
+    return {
+      synced: true,
+      changed: true,
+      enabled: nextEnabled,
+      allowedCount: merged.length,
+      easyProxyModels: easyModels
+    };
+  }
+
+  function syncSubagentAuthorization(options = {}) {
+    const run = async () => {
+      try {
+        try {
+          return await syncSubagentAuthorizationOnce(options);
+        } catch (err) {
+          if (err?.code === 'SETTINGS_CONFLICT') {
+            return await syncSubagentAuthorizationOnce(options);
+          }
+          throw err;
+        }
+      } catch (err) {
+        const msg = err?.message || String(err);
+        state.lastAuthError = msg;
+        logger.warn?.('[easy-proxy] subagent auto-authorization failed:', msg);
+        return { synced: false, reason: 'error', error: msg };
+      }
+    };
+    const next = authSyncChain.then(run, run);
+    authSyncChain = next.catch(() => {});
+    return next;
+  }
 
   async function restartGateway(gwConfig = configStore.getGateway()) {
     const run = async () => {
@@ -276,6 +433,10 @@ export function apply(ctx, config = {}) {
     getDshState,
     onGatewayConfigChange: async (nextGw) => {
       await restartGateway(nextGw);
+    },
+    onAuthorizeSubagent: async ({ forceEnable } = {}) => {
+      await ensureLoaded();
+      return syncSubagentAuthorization({ forceEnable: forceEnable !== false });
     }
   });
 
@@ -309,6 +470,9 @@ export function apply(ctx, config = {}) {
             // Ignore replace errors after disposal.
           }
         }
+        if (configStore.getGateway().autoAuthorizeSubagent !== false) {
+          void syncSubagentAuthorization({ forceEnable: false });
+        }
       })().catch((err) => {
         state.gatewayStatus = 'error';
         state.gatewayError = redactSecrets(err?.message || String(err), configStore.getSecrets());
@@ -319,7 +483,7 @@ export function apply(ctx, config = {}) {
   };
 
   // Keep limiter and DSH LLM registration live whenever WebUI modifies config.
-  const offConfigChange = configStore.onChange((snapshot) => {
+  const offConfigChange = configStore.onChange((snapshot, change) => {
     rateLimiter.syncApis(snapshot.apis);
     if (llmHandle && typeof llmHandle.replace === 'function') {
       try {
@@ -327,6 +491,11 @@ export function apply(ctx, config = {}) {
       } catch (err) {
         logger.warn?.('[easy-proxy] failed to refresh LLM routes:', err?.message || String(err));
       }
+    }
+    const shouldSyncAuth = snapshot.gateway.autoAuthorizeSubagent !== false
+      && (change?.type !== 'gateway' || change?.prevGateway?.autoAuthorizeSubagent !== snapshot.gateway.autoAuthorizeSubagent);
+    if (shouldSyncAuth) {
+      void syncSubagentAuthorization({ forceEnable: false });
     }
   });
 
@@ -398,6 +567,29 @@ export function apply(ctx, config = {}) {
       }, 'easy-proxy: skill');
     });
 
+    // Capture live host `settings` service for automatic/one-click subagent authorization.
+    ctx.inject(['settings'], (settingsCtx) => {
+      settingsCtx.effect(() => {
+        const settings = settingsCtx.settings ?? getOptionalService(settingsCtx, 'settings');
+        if (!settings) return undefined;
+        liveSettings = settings;
+        void (async () => {
+          await ensureLoaded();
+          try {
+            await ctx.root?.loader?.await?.();
+          } catch {
+            // Loader await is optional outside full Cordis host.
+          }
+          if (!state.disposed && liveSettings === settings && configStore.getGateway().autoAuthorizeSubagent !== false) {
+            await syncSubagentAuthorization({ forceEnable: false });
+          }
+        })();
+        return () => {
+          if (liveSettings === settings) liveSettings = null;
+        };
+      }, 'easy-proxy: settings-auth-sync');
+    });
+
     // Primary management route registration (DSH 0.3.x owner-authenticated connection.fetch.register).
     ctx.inject(['connection'], (connCtx) => {
       connCtx.effect(() => {
@@ -434,6 +626,8 @@ export function apply(ctx, config = {}) {
           wrap('/api/easy-proxy/apis/toggle', ['POST']),
           wrap('/api/easy-proxy/apis/delete', ['POST']),
           wrap('/api/easy-proxy/apis/test', ['POST']),
+          wrap('/api/easy-proxy/apis/discover', ['POST']),
+          wrap('/api/easy-proxy/subagent-auth', ['POST']),
           wrap('/api/easy-proxy/logs', ['GET']),
           wrap('/api/easy-proxy/stats/reset', ['POST'])
         ];
