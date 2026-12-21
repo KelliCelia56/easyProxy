@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>EasyProxy · API 并发与 RPM 限流网关</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --layer: #eef1f5;
+      --border: #d8dee6;
+      --text: #111827;
+      --muted: #6b7280;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --ok: #15803d;
+      --warn: #b45309;
+      --err: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115;
+        --card: #171a21;
+        --layer: #20242d;
+        --border: #2e3440;
+        --text: #f3f4f6;
+        --muted: #9ca3af;
+        --primary: #3b82f6;
+        --primary-fg: #ffffff;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 14px;
+      padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+    }
+    .wrap { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+    h1 { margin: 0; font-size: 21px; }
+    .sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+    .badge {
+      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--card);
+    }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+    .badge.warn { color: var(--warn); border-color: var(--warn); }
+    .tabs {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+      background: var(--layer); padding: 4px; border-radius: 12px; border: 1px solid var(--border);
+    }
+    .tab {
+      min-height: 44px; border: none; border-radius: 9px; background: transparent;
+      color: var(--muted); font-size: 14px; font-weight: 500; cursor: pointer;
+    }
+    .tab.active { background: var(--card); color: var(--text); font-weight: 600; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+    .meters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .meter { background: var(--layer); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; }
+    .meter-label { font-size: 11px; color: var(--muted); }
+    .meter-val { font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    label { font-size: 13px; font-weight: 600; color: var(--muted); }
+    input, select, textarea {
+      width: 100%; min-height: 44px; padding: 10px 12px; font-size: 16px;
+      border-radius: 9px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    button {
+      min-height: 44px; padding: 9px 14px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--layer); color: var(--text); font-size: 14px; font-weight: 500; cursor: pointer;
+    }
+    button.primary { background: var(--primary); color: var(--primary-fg); border: none; font-weight: 600; }
+    button.danger { background: transparent; color: var(--err); border-color: var(--err); }
+    .code {
+      padding: 9px 11px; border-radius: 8px; background: var(--layer); border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere;
+    }
+    .banner {
+      padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border);
+      font-size: 13px; overflow-wrap: anywhere;
+    }
+    .banner.ok { border-color: var(--ok); color: var(--ok); }
+    .banner.err { border-color: var(--err); color: var(--err); }
+    .banner.warn { border-color: var(--warn); color: var(--warn); }
+    .check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 14px; }
+    .check input { width: 20px; min-height: 20px; }
+    .hidden { display: none !important; }
+    .log { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>EasyProxy</h1>
+        <div id="subtitle" class="sub">加载中…</div>
+      </div>
+      <span id="statusBadge" class="badge">● 启动中</span>
+    </div>
+
+    <div class="tabs">
+      <button type="button" class="tab active" data-tab="apis">API 列表</button>
+      <button type="button" class="tab" data-tab="form">＋ 新增 / 编辑</button>
+      <button type="button" class="tab" data-tab="gateway">网关与日志</button>
+    </div>
+
+    <div id="notice" class="banner hidden"></div>
+
+    <section id="tab-apis" class="col" style="display:flex;flex-direction:column;gap:12px;">
+      <div id="apiList"></div>
+    </section>
+
+    <section id="tab-form" class="card hidden">
+      <strong id="formTitle" style="font-size:16px;">新增 API</strong>
+      <form id="apiForm" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="grid2">
+          <div class="field">
+            <label>ID（唯一标识）*</label>
+            <input id="fId" class="mono" required placeholder="my-api" autocapitalize="none" />
+          </div>
+          <div class="field">
+            <label>显示名称</label>
+            <input id="fName" placeholder="我的 API" />
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>协议</label>
+            <select id="fProtocol">
+              <option value="openai">OpenAI Compatible</option>
+              <option value="anthropic">Anthropic Compatible</option>
+              <option value="passthrough">通用 HTTP 透传</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>默认上游模型</label>
+            <input id="fModel" class="mono" placeholder="gpt-4.1" autocapitalize="none" />
+          </div>
+        </div>
+        <div class="field">
+          <label>上游 Base URL *</label>
+          <input id="fBaseUrl" class="mono" type="url" required placeholder="https://api.openai.com/v1" />
+        </div>
+        <div class="field">
+          <label>API Key（编辑留空保留原值）</label>
+          <input id="fApiKey" class="mono" type="password" placeholder="sk-..." autocomplete="off" />
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>最大并发数</label>
+            <input id="fConc" type="number" min="1" max="1000" value="1" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label>RPM（0=不限）</label>
+            <input id="fRpm" type="number" min="0" max="100000" value="10" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label>超限策略</label>
+            <select id="fOnLimit">
+              <option value="queue">排队等待（默认）</option>
+              <option value="reject">立即返回 429</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>鉴权头</label>
+            <input id="fAuthHeader" class="mono" value="auto" placeholder="auto | bearer | x-api-key | none" />
+          </div>
+          <div class="field">
+            <label>额外模型（逗号分隔）</label>
+            <input id="fExtraModels" class="mono" placeholder="gpt-4.1-mini" />
+          </div>
+        </div>
+        <div class="row">
+          <button type="submit" class="primary" style="flex:1 1 160px;">保存 API</button>
+          <button type="button" id="cancelForm">取消</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="tab-gateway" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+      <form id="gwForm" class="card">
+        <strong style="font-size:16px;">网关设置</strong>
+        <div class="grid2">
+          <div class="field"><label>监听地址</label><input id="gHost" class="mono" /></div>
+          <div class="field"><label>端口</label><input id="gPort" type="number" min="0" max="65535" /></div>
+        </div>
+        <div class="field">
+          <label>网关访问令牌（可选）</label>
+          <input id="gToken" class="mono" type="password" placeholder="留空不修改" />
+        </div>
+        <button type="submit" class="primary">保存并重启网关</button>
+      </form>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:16px;">最近请求日志</strong>
+          <button type="button" id="resetBtn" class="danger">清空统计</button>
+        </div>
+        <div id="logList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const API = {
+      status: 'api/easy-proxy/status',
+      config: 'api/easy-proxy/config',
+      gateway: 'api/easy-proxy/gateway',
+      saveApi: 'api/easy-proxy/apis/save',
+      toggleApi: 'api/easy-proxy/apis/toggle',
+      deleteApi: 'api/easy-proxy/apis/delete',
+      testApi: 'api/easy-proxy/apis/test',
+      logs: 'api/easy-proxy/logs',
+      resetStats: 'api/easy-proxy/stats/reset'
+    };
+    let editingTargetId = null;
+    let lastStatus = null;
+    let lastConfig = null;
+    let confirmDelete = null;
+
+    const $ = (id) => document.getElementById(id);
+    function showNotice(text, tone = 'ok') {
+      const el = $('notice');
+      el.textContent = text;
+      el.className = 'banner ' + tone;
+    }
+    async function apiJson(url, opts = {}) {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        ...opts,
+        headers: { ...(opts.body ? { 'content-type': 'application/json' } : {}), ...(opts.headers || {}) }
+      });
+      const json = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+      if (!res.ok || json.ok === false) throw new Error(json.error || ('HTTP ' + res.status));
+      return json;
+    }
+    function switchTab(name) {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+      ['apis', 'form', 'gateway'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== name));
+      if (name === 'gateway') refreshLogs();
+    }
+    document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
+      if (b.dataset.tab === 'form' && !editingTargetId) resetForm();
+      switchTab(b.dataset.tab);
+    }));
+    function resetForm() {
+      editingTargetId = null;
+      $('formTitle').textContent = '新增 API';
+      $('fId').disabled = false;
+      $('fId').value = '';
+      $('fName').value = '';
+      $('fProtocol').value = 'openai';
+      $('fModel').value = '';
+      $('fBaseUrl').value = 'https://api.openai.com/v1';
+      $('fApiKey').value = '';
+      $('fApiKey').placeholder = 'sk-...';
+      $('fConc').value = '1';
+      $('fRpm').value = '10';
+      $('fOnLimit').value = 'queue';
+      $('fAuthHeader').value = 'auto';
+      $('fExtraModels').value = '';
+    }
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+    function renderApis() {
+      const box = $('apiList');
+      const apis = lastConfig?.apis || [];
+      const stats = lastStatus?.stats || {};
+      const listen = lastStatus?.gateway?.listenUrl || location.origin;
+      if (apis.length === 0) {
+        box.innerHTML = '<div class="card" style="text-align:center;"><strong>还没有配置任何 API</strong><span class="sub">切换到「＋ 新增 / 编辑」添加你的第一个 API。</span></div>';
+        return;
+      }
+      box.innerHTML = apis.map((api) => {
+        const st = stats[api.id] || { active: 0, queued: 0, rpmUsed: 0, totalRejected: 0 };
+        const proxyUrl = listen + '/proxy/' + api.id;
+        return '<div class="card" style="opacity:' + (api.enabled ? 1 : 0.7) + '">' +
+          '<div class="row" style="justify-content:space-between;"><div><strong>' + esc(api.name || api.id) + '</strong><div class="sub">' +
+          esc(api.id) + ' · ' + esc(api.protocol) + (api.model ? ' · ' + esc(api.model) : '') + '</div></div>' +
+          '<span class="badge ' + (api.enabled ? 'ok' : '') + '">' + (api.enabled ? '启用' : '停用') + '</span></div>' +
+          '<div class="meters">' +
+          '<div class="meter"><div class="meter-label">并发</div><div class="meter-val">' + st.active + '/' + api.maxConcurrency + '</div></div>' +
+          '<div class="meter"><div class="meter-label">RPM</div><div class="meter-val">' + st.rpmUsed + '/' + (api.rpm > 0 ? api.rpm : '∞') + '</div></div>' +
+          '<div class="meter"><div class="meter-label">排队/拒绝</div><div class="meter-val">' + st.queued + '/' + st.totalRejected + '</div></div></div>' +
+          '<div class="code">' + esc(proxyUrl) + '</div>' +
+          '<div class="row">' +
+          '<button type="button" data-act="toggle" data-id="' + esc(api.id) + '" data-en="' + (!api.enabled) + '">' + (api.enabled ? '停用' : '启用') + '</button>' +
+          '<button type="button" data-act="test" data-id="' + esc(api.id) + '">测试</button>' +
+          '<button type="button" data-act="edit" data-id="' + esc(api.id) + '">编辑</button>' +
+          (confirmDelete === api.id
+            ? '<button type="button" class="danger" data-act="confirm-del" data-id="' + esc(api.id) + '">确认删除</button><button type="button" data-act="cancel-del">取消</button>'
+            : '<button type="button" class="danger" data-act="del" data-id="' + esc(api.id) + '">删除</button>') +
+          '</div></div>';
+      }).join('');
+    }
+    $('apiList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      const id = btn.dataset.id;
+      try {
+        if (act === 'toggle') {
+          const r = await apiJson(API.toggleApi, { method: 'POST', body: JSON.stringify({ id, enabled: btn.dataset.en === 'true' }) });
+          lastConfig = r.config; lastStatus = r.status; renderApis();
+        } else if (act === 'test') {
+          showNotice('正在测试 ' + id + '…', 'warn');
+          const r = await apiJson(API.testApi, { method: 'POST', body: JSON.stringify({ id }) });
+          showNotice((r.probe.ok ? '✓ ' : '✕ ') + id + ': ' + r.probe.detail + ' (' + r.probe.latencyMs + 'ms)', r.probe.ok ? 'ok' : 'err');
+        } else if (act === 'edit') {
+          const api = (lastConfig?.apis || []).find((a) => a.id === id);
+          if (!api) return;
+          editingTargetId = api.id;
+          $('formTitle').textContent = '编辑 API：' + api.id;
+          $('fId').value = api.id; $('fId').disabled = true;
+          $('fName').value = api.name || '';
+          $('fProtocol').value = api.protocol || 'openai';
+          $('fModel').value = api.model || '';
+          $('fBaseUrl').value = api.baseUrl || '';
+          $('fApiKey').value = '';
+          $('fApiKey').placeholder = api.hasApiKey ? ('已保存：' + api.apiKeyPreview) : 'sk-...';
+          $('fConc').value = api.maxConcurrency;
+          $('fRpm').value = api.rpm;
+          $('fOnLimit').value = api.onLimit || 'queue';
+          $('fAuthHeader').value = api.authHeader || 'auto';
+          $('fExtraModels').value = (api.extraModels || []).join(', ');
+          switchTab('form');
+        } else if (act === 'del') {
+          confirmDelete = id; renderApis();
+        } else if (act === 'cancel-del') {
+          confirmDelete = null; renderApis();
+        } else if (act === 'confirm-del') {
+          const r = await apiJson(API.deleteApi, { method: 'POST', body: JSON.stringify({ id }) });
+          lastConfig = r.config; lastStatus = r.status; confirmDelete = null; renderApis();
+          showNotice('已删除 ' + id);
+        }
+      } catch (err) {
+        showNotice(err.message, 'err');
+      }
+    });
+    $('cancelForm').addEventListener('click', () => { resetForm(); switchTab('apis'); });
+    $('apiForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const body = {
+          targetId: editingTargetId,
+          id: $('fId').value.trim(),
+          name: $('fName').value.trim(),
+          protocol: $('fProtocol').value,
+          model: $('fModel').value.trim(),
+          baseUrl: $('fBaseUrl').value.trim(),
+          apiKey: $('fApiKey').value,
+          maxConcurrency: Number($('fConc').value),
+          rpm: Number($('fRpm').value),
+          onLimit: $('fOnLimit').value,
+          authHeader: $('fAuthHeader').value.trim() || 'auto',
+          extraModels: $('fExtraModels').value
+        };
+        const r = await apiJson(API.saveApi, { method: 'POST', body: JSON.stringify(body) });
+        lastConfig = r.config; lastStatus = r.status;
+        resetForm(); renderApis(); switchTab('apis');
+        showNotice('已保存 ' + r.api.name);
+      } catch (err) {
+        showNotice(err.message, 'err');
+      }
+    });
+    $('gwForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const body = { host: $('gHost').value.trim(), port: Number($('gPort').value), gatewayToken: $('gToken').value };
+        const r = await apiJson(API.gateway, { method: 'POST', body: JSON.stringify(body) });
+        lastConfig = r.config; lastStatus = r.status; $('gToken').value = '';
+        showNotice('网关设置已保存');
+      } catch (err) {
+        showNotice(err.message, 'err');
+      }
+    });
+    $('resetBtn').addEventListener('click', async () => {
+      try {
+        const r = await apiJson(API.resetStats, { method: 'POST', body: '{}' });
+        lastStatus = r.status; renderApis(); refreshLogs(); showNotice('已清空统计');
+      } catch (err) {
+        showNotice(err.message, 'err');
+      }
+    });
+    async function refreshStatus(withCfg = false) {
+      try {
+        lastStatus = await apiJson(API.status);
+        const gw = lastStatus.gateway || {};
+        $('subtitle').textContent = (gw.listenUrl || location.origin) + ' · v' + (lastStatus.version || '0.1.0');
+        $('statusBadge').textContent = gw.status === 'ready' ? '● 运行中' : ('● ' + (gw.status || '未知'));
+        $('statusBadge').className = 'badge ' + (gw.status === 'ready' ? 'ok' : 'warn');
+        if (withCfg) {
+          const c = await apiJson(API.config);
+          lastConfig = c.config;
+          $('gHost').value = c.config.gateway.host;
+          $('gPort').value = c.config.gateway.port;
+        }
+        renderApis();
+      } catch (err) {
+        showNotice(err.message, 'err');
+      }
+    }
+    async function refreshLogs() {
+      try {
+        const r = await apiJson(API.logs + '?limit=50');
+        const list = $('logList');
+        if (!r.logs.length) {
+          list.innerHTML = '<span class="sub">暂无请求记录</span>';
+          return;
+        }
+        list.innerHTML = r.logs.map((l) =>
+          '<div class="log"><div class="row" style="justify-content:space-between;"><strong>' +
+          esc(l.apiId + ' · ' + l.source) + '</strong><span style="color:' + (l.ok ? 'var(--ok)' : 'var(--err)') + '">' +
+          esc(l.status + ' · ' + l.durationMs + 'ms') + '</span></div><div class="sub">' +
+          esc(l.method + ' ' + l.path + (l.model ? ' [' + l.model + ']' : '') + (l.waitedMs > 0 ? ' · wait ' + l.waitedMs + 'ms' : '')) +
+          '</div>' + (l.error ? '<div style="color:var(--err);">' + esc(l.error) + '</div>' : '') + '</div>'
+        ).join('');
+      } catch {}
+    }
+    refreshStatus(true);
+    setInterval(() => refreshStatus(false), 2000);
+  </script>
+</body>
+</html>

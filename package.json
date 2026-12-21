@@ -1,0 +1,81 @@
+{
+  "name": "dsh-easy-proxy",
+  "version": "0.1.0",
+  "description": "Mobile-friendly rate-limiting API gateway (concurrency + RPM), native DSH LLM provider, WebUI, and one-turn subagent skill for DeepSeek Harness.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KelliCelia56/easyProxy.git"
+  },
+  "homepage": "https://github.com/KelliCelia56/easyProxy#readme",
+  "bugs": {
+    "url": "https://github.com/KelliCelia56/easyProxy/issues"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "proxy",
+    "gateway",
+    "rate-limit",
+    "rpm",
+    "mobile",
+    "skill"
+  ],
+  "main": "./dsh-plugin/index.mjs",
+  "bin": {
+    "easy-proxy": "./bin/easy-proxy.mjs"
+  },
+  "exports": {
+    ".": "./dsh-plugin/index.mjs",
+    "./client": "./dsh-plugin/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/",
+    "dsh-plugin/",
+    "skills/",
+    "web/",
+    "bin/",
+    "locale/",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0",
+    "@deepseek-ai/schemastery": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.1-rc.1 <0.4.0-0"
+  },
+  "scripts": {
+    "start": "node bin/easy-proxy.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

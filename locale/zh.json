@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EasyProxy 限流网关",
+    "description": "按 API 限制并发数与 RPM（滑动窗口排队或 429 拒绝），提供手机端友好的配置界面、DSH 原生模型接入（easy-proxy）与单轮子代理 Skill。"
+  }
+}

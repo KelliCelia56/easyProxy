@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EasyProxy Rate-Limit Gateway",
+    "description": "Per-API concurrency & RPM rate-limiting gateway with mobile-friendly WebUI, native DSH LLM provider (easy-proxy), and one-turn subagent Skill."
+  }
+}
