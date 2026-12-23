@@ -1,6 +1,6 @@
 {
   "name": "dsh-easy-proxy",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Mobile-friendly rate-limiting API gateway (concurrency + RPM), native DSH LLM provider, WebUI, and one-turn subagent skill for DeepSeek Harness.",
   "type": "module",
   "repository": {

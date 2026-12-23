@@ -6,6 +6,7 @@ import { RateLimiter, RequestLogBuffer } from '../src/rate-limiter.mjs';
 import { startGatewayServer } from '../src/gateway-server.mjs';
 import { EasyProxyLlmAdapter, PROVIDER_ID } from '../src/llm-adapter.mjs';
 import { createManagementHandlers } from '../src/api-routes.mjs';
+import { PresetLink } from './preset-link.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -130,9 +131,9 @@ function getOptionalService(ctx, serviceName) {
 async function readPackageVersion() {
   try {
     const pkg = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
-    return pkg.version || '0.1.0';
+    return pkg.version || '0.3.0';
   } catch {
-    return '0.1.0';
+    return '0.3.0';
   }
 }
 
@@ -157,7 +158,7 @@ export function apply(ctx, config = {}) {
   const logBuffer = new RequestLogBuffer({ maxEntries: 100 });
 
   const state = {
-    version: '0.2.0',
+    version: '0.3.0',
     gatewayStatus: 'starting',
     gatewayHandle: null,
     gatewayError: null,
@@ -255,7 +256,8 @@ export function apply(ctx, config = {}) {
     return {
       llmRegistered: state.llmRegistered,
       skillRegistered: state.skillRegistered,
-      subagentSelection
+      subagentSelection,
+      presetLink: presetLink.status()
     };
   };
 
@@ -482,8 +484,22 @@ export function apply(ctx, config = {}) {
     return initPromise;
   };
 
+  const presetLink = new PresetLink({
+    getConfig: () => configStore.getConfig(),
+    getService: (name) => getOptionalService(ctx, name),
+    ensureLoaded,
+    logger
+  });
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/created', (event) => presetLink.created(event));
+    ctx.on('agent/request', (event, next) => presetLink.request(event, next));
+    ctx.on('agent/status', (event) => presetLink.statusChanged(event));
+    ctx.on('agent/disposed', (event) => presetLink.disposed(event));
+  }
+
   // Keep limiter and DSH LLM registration live whenever WebUI modifies config.
   const offConfigChange = configStore.onChange((snapshot, change) => {
+    presetLink.configChanged();
     rateLimiter.syncApis(snapshot.apis);
     if (llmHandle && typeof llmHandle.replace === 'function') {
       try {
@@ -504,6 +520,7 @@ export function apply(ctx, config = {}) {
     void ensureLoaded();
     return async () => {
       state.disposed = true;
+      presetLink.disconnect();
       offConfigChange();
       await initPromise?.catch(() => {});
       await restartChain.catch(() => {});
@@ -602,7 +619,7 @@ export function apply(ctx, config = {}) {
           requestBody: 'buffered',
           async fetch(req) {
             await ensureLoaded();
-            return mgmt.handle(req, routePath);
+            return mgmt.handle(req, routePath, { allowPresetEdit: routePath === '/api/easy-proxy/apis/save' && typeof ctx.on === 'function' });
           }
         });
 
@@ -631,10 +648,25 @@ export function apply(ctx, config = {}) {
           wrap('/api/easy-proxy/logs', ['GET']),
           wrap('/api/easy-proxy/stats/reset', ['POST'])
         ];
+        const disconnectPresetLink = typeof ctx.on === 'function' ? presetLink.connect() : null;
+        if (disconnectPresetLink) {
+          for (const action of ['next', 'finish']) {
+            disposers.push(conn.fetch.register({
+              path: `/api/easy-proxy/preset-jobs/${action}`,
+              methods: ['POST'],
+              requestBody: 'buffered',
+              async fetch(req) {
+                await ensureLoaded();
+                return presetLink[action](req);
+              }
+            }));
+          }
+        }
         void wrapDynamic;
         state.connectionRoutesActive = true;
         return () => {
           state.connectionRoutesActive = false;
+          disconnectPresetLink?.();
           for (const d of disposers) {
             if (typeof d === 'function') d();
           }

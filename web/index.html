@@ -529,7 +529,7 @@
       try {
         lastStatus = await apiJson(API.status);
         const gw = lastStatus.gateway || {};
-        $('subtitle').textContent = (gw.listenUrl || location.origin) + ' · v' + (lastStatus.version || '0.1.0');
+        $('subtitle').textContent = (gw.listenUrl || location.origin) + ' · v' + (lastStatus.version || '0.3.0');
         $('statusBadge').textContent = gw.status === 'ready' ? '● 运行中' : ('● ' + (gw.status || '未知'));
         $('statusBadge').className = 'badge ' + (gw.status === 'ready' ? 'ok' : 'warn');
         if (withCfg) {

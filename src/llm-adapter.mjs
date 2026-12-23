@@ -768,6 +768,29 @@ function buildModelDescription(api) {
   return parts.join(' ');
 }
 
+function exposedApis(config) {
+  return config.apis.filter(
+    (api) => api.enabled && api.exposeToDsh !== false && (api.protocol === 'openai' || api.protocol === 'anthropic')
+  );
+}
+
+export function resolveExposedRoute(config, modelId) {
+  for (const api of exposedApis(config)) {
+    const isDefault = api.id === modelId;
+    const extra = isDefault ? null : api.extraModels.find((name) => name && `${api.id}/${name}` === modelId);
+    if (!isDefault && !extra) continue;
+    const upstreamModel = isDefault ? api.model || api.id : extra;
+    return {
+      api,
+      routeId: modelId,
+      upstreamModel,
+      displayName: isDefault ? api.name || api.id : `${api.name || api.id} · ${extra}`,
+      binding: api.subagentPresets?.find((entry) => entry.model === upstreamModel)
+    };
+  }
+  return null;
+}
+
 export class EasyProxyLlmAdapter {
   constructor({
     configStore,
@@ -816,32 +839,11 @@ export class EasyProxyLlmAdapter {
   }
 
   _exposedApis() {
-    return this.configStore.getConfig().apis.filter(
-      (api) => api.enabled && api.exposeToDsh !== false && (api.protocol === 'openai' || api.protocol === 'anthropic')
-    );
+    return exposedApis(this.configStore.getConfig());
   }
 
   _resolveRoute(modelId) {
-    const apis = this._exposedApis();
-    for (const api of apis) {
-      if (api.id === modelId) {
-        return {
-          api,
-          upstreamModel: api.model || api.id,
-          displayName: api.name || api.id
-        };
-      }
-      for (const extra of api.extraModels) {
-        if (extra && `${api.id}/${extra}` === modelId) {
-          return {
-            api,
-            upstreamModel: extra,
-            displayName: `${api.name || api.id} · ${extra}`
-          };
-        }
-      }
-    }
-    return null;
+    return resolveExposedRoute(this.configStore.getConfig(), modelId);
   }
 
   async listModels(provider = PROVIDER_ID) {

@@ -29,6 +29,7 @@ export const DEFAULT_API_ENTRY = Object.freeze({
   authHeader: 'auto',
   model: '',
   extraModels: [],
+  subagentPresets: [],
   maxConcurrency: 1,
   rpm: 10,
   onLimit: 'queue',
@@ -203,6 +204,23 @@ function normalizeAuthHeader(raw) {
   return trimmed;
 }
 
+function normalizeSubagentPresets(input, existing, models) {
+  if (input === undefined) {
+    return (existing ?? []).filter((entry) => models.has(entry.model)).map((entry) => ({ ...entry }));
+  }
+  if (!Array.isArray(input)) throw createValidationError('subagentPresets must be an array');
+  const seen = new Set();
+  return input.map((entry) => {
+    const validString = (value) => typeof value === 'string' && value.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+    if (!entry || !validString(entry.model) || !validString(entry.presetId)
+        || !models.has(entry.model) || seen.has(entry.model)) {
+      throw createValidationError('Invalid or duplicate subagent preset mapping');
+    }
+    seen.add(entry.model);
+    return { model: entry.model, presetId: entry.presetId };
+  });
+}
+
 export function validateApiEntry(input, existing = null) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw createValidationError('API entry must be a JSON object');
@@ -255,6 +273,9 @@ export function validateApiEntry(input, existing = null) {
   const extraModels = input.extraModels !== undefined
     ? normalizeExtraModels(input.extraModels)
     : (existing?.extraModels ? [...existing.extraModels] : []);
+  const subagentPresets = normalizeSubagentPresets(
+    input.subagentPresets, existing?.subagentPresets, new Set([model || rawId, ...extraModels])
+  );
 
   const maxConcurrency = toInt(input.maxConcurrency, existing?.maxConcurrency ?? 1, {
     min: 1, max: 1000, label: 'maxConcurrency'
@@ -352,6 +373,7 @@ export function validateApiEntry(input, existing = null) {
     authHeader,
     model,
     extraModels,
+    subagentPresets,
     maxConcurrency,
     rpm,
     onLimit,
@@ -419,13 +441,20 @@ export function normalizeConfig(raw) {
   return { version: 1, gateway, apis };
 }
 
+function cloneApi(api) {
+  return {
+    ...api,
+    extraModels: [...api.extraModels],
+    subagentPresets: (api.subagentPresets ?? []).map((entry) => ({ ...entry })),
+    reasoningEfforts: [...(api.reasoningEfforts ?? [])],
+    extraHeaders: { ...api.extraHeaders }
+  };
+}
+
 function publicApiEntry(api) {
-  const { apiKey, ...rest } = api;
+  const { apiKey, ...rest } = cloneApi(api);
   return {
     ...rest,
-    extraModels: [...api.extraModels],
-    reasoningEfforts: [...(api.reasoningEfforts ?? [])],
-    extraHeaders: { ...api.extraHeaders },
     hasApiKey: apiKey.length > 0,
     apiKeyPreview: maskApiKey(apiKey)
   };
@@ -435,12 +464,7 @@ function cloneConfig(config) {
   return {
     version: 1,
     gateway: { ...config.gateway },
-    apis: config.apis.map((api) => ({
-      ...api,
-      extraModels: [...api.extraModels],
-      reasoningEfforts: [...(api.reasoningEfforts ?? [])],
-      extraHeaders: { ...api.extraHeaders }
-    }))
+    apis: config.apis.map(cloneApi)
   };
 }
 
@@ -490,12 +514,7 @@ export class ConfigStore {
   getApi(id) {
     const api = this.config.apis.find((item) => item.id === id);
     if (!api) return undefined;
-    return {
-      ...api,
-      extraModels: [...api.extraModels],
-      reasoningEfforts: [...(api.reasoningEfforts ?? [])],
-      extraHeaders: { ...api.extraHeaders }
-    };
+    return cloneApi(api);
   }
 
   getSecrets() {
@@ -581,11 +600,7 @@ export class ConfigStore {
         existing
       );
 
-      const nextApis = this.config.apis.map((api) => ({
-        ...api,
-        extraModels: [...api.extraModels],
-        extraHeaders: { ...api.extraHeaders }
-      }));
+      const nextApis = this.config.apis.map(cloneApi);
 
       if (existingIndex >= 0) {
         nextApis[existingIndex] = normalized;
@@ -621,10 +636,8 @@ export class ConfigStore {
         throw err;
       }
       const nextApis = this.config.apis.map((api, i) => ({
-        ...api,
-        enabled: i === index ? (enabled !== undefined ? Boolean(enabled) : !api.enabled) : api.enabled,
-        extraModels: [...api.extraModels],
-        extraHeaders: { ...api.extraHeaders }
+        ...cloneApi(api),
+        enabled: i === index ? (enabled !== undefined ? Boolean(enabled) : !api.enabled) : api.enabled
       }));
       const nextConfig = {
         version: 1,
@@ -649,11 +662,7 @@ export class ConfigStore {
       }
       const nextApis = this.config.apis
         .filter((a) => a.id !== id)
-        .map((api) => ({
-          ...api,
-          extraModels: [...api.extraModels],
-          extraHeaders: { ...api.extraHeaders }
-        }));
+        .map(cloneApi);
       const nextConfig = {
         version: 1,
         gateway: { ...this.config.gateway },

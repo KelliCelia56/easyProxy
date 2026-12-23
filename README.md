@@ -47,7 +47,7 @@ https://github.com/KelliCelia56/easyProxy
 
 ## 三、在 DSH 中使用 `/easy-proxy` 单轮子代理 Skill（吃预设提示词注入）
 
-1. **自动授权（v0.2.0 默认开启）**：EasyProxy 会通过 DSH `ctx.settings` 自动把已暴露的模型实时写入 `subagent-model-selection-settings`（保留其他提供方已勾选的路由，无需重启）。
+1. **自动授权（自 v0.2.0 起默认开启）**：EasyProxy 会通过 DSH `ctx.settings` 自动把已暴露的模型实时写入 `subagent-model-selection-settings`（保留其他提供方已勾选的路由，无需重启）。
    - 如果此前关闭了该开关或使用旧版环境，可在侧栏 **EasyProxy** 面板顶部点击 **「一键授权给子智能体」**；
    - 或手动前往 DSH **插件 → 子智能体 → 模型选择**，开启「允许 Agent 为子智能体选择模型」并勾选 `easy-proxy/<你的API-ID>`。
 2. 在对话中使用 `/easy-proxy`（或在描述中要求通过 EasyProxy 调用某 API）。
@@ -57,6 +57,16 @@ https://github.com/KelliCelia56/easyProxy
    - 写出完整、自包含、足够详细的提示词；
    - 调用 `subagent` 指定 `provider: "easy-proxy"` 与 `model: "<id>"`（按需传 `reasoning_effort`）；
    - 约束子代理严禁多余工具调用、在一轮回复内直接输出完整结果（同时自动继承 DSH 自身的预设提示词注入，仅消耗 1 次 RPM）。
+
+### 为不同子模型选择 preset-enhance 预设（v0.3.0）
+
+在 DSH Web 中使用 `dsh-preset-enhance 0.3.8-rc.1` 时，可以在 EasyProxy 的 API 编辑窗口内为**默认上游模型**及「高级设置」中的每个**额外模型**分别选择已保存的预设，然后点击原来的「保存 API」。选择「沿用工作台规则」即可解除该模型的关联。预设按 ID 关联，名称修改后会自动显示新名称。
+
+照常通过 `subagent(provider="easy-proxy", model="<id>")` 或 `<id>/<extraModel>` 指定模型。新建 spawn 子智能体在首轮开始前固定所选预设，由 preset-enhance 编译和注入。已经创建的会话继续使用其会话预设。
+
+有预设关联的模型在派发时需要同一 DSH 实例中至少一个已登录、可响应的 Web 页面。关闭 EasyProxy 面板后仍可使用。遇到预设目录不可用、会话选择冲突、绑定超时或登录失效时，请核对关联并恢复页面后重新派发，绑定失败的子智能体不会消耗上游配额。超时后该子会话的预设写入可能已提交，后续派发会创建新子会话。
+
+升级插件后请重启对应的 DSH 进程。如果编辑窗口显示预设编辑暂不可用，确认新版后端已加载并启用 preset-enhance。无预设关联的模型可照常使用，无需在线页面。
 
 ---
 

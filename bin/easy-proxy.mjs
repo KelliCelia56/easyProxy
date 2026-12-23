@@ -35,9 +35,9 @@ function parseArgs(argv) {
 async function readVersion() {
   try {
     const pkg = JSON.parse(await readFile(path.resolve(HERE, '..', 'package.json'), 'utf8'));
-    return pkg.version || '0.1.0';
+    return pkg.version || '0.3.0';
   } catch {
-    return '0.1.0';
+    return '0.3.0';
   }
 }
 

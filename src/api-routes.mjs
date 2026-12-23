@@ -26,7 +26,7 @@ export function createManagementHandlers({
   configStore,
   rateLimiter,
   logBuffer,
-  version = '0.1.0',
+  version = '0.3.0',
   getGatewayState = () => ({ status: 'stopped', listenUrl: '', host: '', port: 0, error: null }),
   getDshState = () => ({ llmRegistered: false, skillRegistered: false, subagentSelection: null }),
   onGatewayConfigChange = async () => {},
@@ -134,7 +134,7 @@ export function createManagementHandlers({
     return { ok, status, latencyMs, url: redactSecrets(url, secrets), method, detail };
   }
 
-  async function handle(req, overridePath = null) {
+  async function handle(req, overridePath = null, { allowPresetEdit = false } = {}) {
     const secrets = () => configStore.getSecrets();
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -163,11 +163,13 @@ export function createManagementHandlers({
       }
       if (pathname === '/api/easy-proxy/apis' && method === 'POST') {
         const body = await readJson(req);
+        if (Object.hasOwn(body ?? {}, 'subagentPresets')) return jsonResponse({ ok: false, error: 'Preset editing requires the DSH owner save route' }, 403);
         const result = await configStore.upsertApi(body, null);
         return jsonResponse({ ok: true, ...result, status: buildStatusPayload() }, 201);
       }
       if (pathname === '/api/easy-proxy/apis/save' && (method === 'POST' || method === 'PUT')) {
         const body = await readJson(req);
+        if (!allowPresetEdit && Object.hasOwn(body ?? {}, 'subagentPresets')) return jsonResponse({ ok: false, error: 'Preset editing requires the DSH owner save route' }, 403);
         const targetId = typeof body?.targetId === 'string' && body.targetId.trim() ? body.targetId.trim() : null;
         const result = await configStore.upsertApi(body, targetId);
         return jsonResponse({ ok: true, ...result, status: buildStatusPayload() }, targetId ? 200 : 201);
@@ -257,6 +259,7 @@ export function createManagementHandlers({
         const id = decodeURIComponent(apiItemMatch[1]);
         if (method === 'PUT' || method === 'POST') {
           const body = await readJson(req);
+          if (Object.hasOwn(body ?? {}, 'subagentPresets')) return jsonResponse({ ok: false, error: 'Preset editing requires the DSH owner save route' }, 403);
           const result = await configStore.upsertApi(body, id);
           return jsonResponse({ ok: true, ...result, status: buildStatusPayload() });
         }

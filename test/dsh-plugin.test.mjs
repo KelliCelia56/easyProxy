@@ -23,6 +23,7 @@ function createMockCordisContext({
   const registeredRoutes = new Map();
   const webPrefixes = [];
   const registeredSkills = [];
+  const listeners = new Map();
   let llmRegistered = null;
   let llmReplaceCount = 0;
   let settingsRev = 1;
@@ -79,6 +80,12 @@ function createMockCordisContext({
       const d = fn();
       if (typeof d === 'function') disposers.push(d);
       return () => { if (typeof d === 'function') d(); };
+    },
+    on(name, fn) {
+      listeners.set(name, fn);
+      const dispose = () => listeners.delete(name);
+      disposers.push(dispose);
+      return dispose;
     },
     get(name) {
       if (name === 'subagentModelSelection') {
@@ -161,6 +168,7 @@ function createMockCordisContext({
     registeredRoutes,
     webPrefixes,
     registeredSkills,
+    listeners,
     subagentState,
     settingsMutateCalls,
     getLlm: () => llmRegistered,
@@ -257,6 +265,7 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
 
     const st0 = await callRoute('/api/easy-proxy/status', 'GET');
     assert.equal(st0.status, 200);
+    assert.equal(st0.json.version, JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8')).version);
     assert.equal(st0.json.gateway.status, 'ready');
     assert.equal(st0.json.dsh.llmRegistered, true);
     assert.equal(st0.json.dsh.skillRegistered, true);
@@ -273,6 +282,7 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
       apiKey: 'sk-super-secret-1234',
       model: 'gpt-demo',
       extraModels: ['gpt-mini'],
+      subagentPresets: [{ model: 'gpt-demo', presetId: 'preset-copy' }],
       reasoningEfforts: ['off', 'high', 'max'],
       defaultReasoningEffort: 'high',
       maxConcurrency: 2,
@@ -282,6 +292,18 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
     assert.equal(created.json.api.hasApiKey, true);
     assert.equal(created.json.api.apiKey, undefined, 'raw apiKey must never leak');
     assert.deepEqual(created.json.api.reasoningEfforts, ['off', 'high', 'max']);
+    assert.deepEqual(created.json.api.subagentPresets, [{ model: 'gpt-demo', presetId: 'preset-copy' }]);
+    assert.equal(created.json.status.dsh.presetLink.mappedRoutes, 1);
+    assert.ok(host.registeredRoutes.has('/api/easy-proxy/preset-jobs/next'));
+    assert.ok(host.registeredRoutes.has('/api/easy-proxy/preset-jobs/finish'));
+    for (const endpoint of ['preset-jobs/next', 'preset-jobs/finish', 'apis/save']) {
+      const response = await fetch(`${st0.json.gateway.listenUrl}/api/easy-proxy/${endpoint}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(endpoint === 'apis/save' ? { targetId: 'demo', subagentPresets: [] } : { v: 1 })
+      });
+      assert.equal(response.status, endpoint === 'apis/save' ? 403 : 404);
+    }
     assert.equal(created.json.api.defaultReasoningEffort, 'high');
     assert.ok(host.getLlmReplaceCount() > replacesBefore, 'llm registration should hot-reload');
 
@@ -317,6 +339,7 @@ test('dsh-plugin/index.mjs registers llm adapter, skill, exact connection routes
     assert.equal(updated.json.api.hasApiKey, true);
     assert.equal(updated.json.api.rpm, 30);
     assert.deepEqual(updated.json.api.reasoningEfforts, ['off', 'high', 'max']);
+    assert.deepEqual(updated.json.api.subagentPresets, created.json.api.subagentPresets);
 
     // Probe connectivity
     const probe = await callRoute('/api/easy-proxy/apis/test', 'POST', { id: 'demo' });
@@ -421,6 +444,21 @@ test('dsh-plugin/index.mjs supports webServer prefix fallback', async () => {
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(host.webPrefixes.length, 1);
     assert.equal(host.webPrefixes[0].path, '/api/easy-proxy/');
+    assert.equal(host.registeredRoutes.has('/api/easy-proxy/preset-jobs/next'), false);
+    const fallback = http.createServer(host.webPrefixes[0].handler);
+    await new Promise((resolve) => fallback.listen(0, '127.0.0.1', resolve));
+    try {
+      for (const endpoint of ['preset-jobs/next', 'preset-jobs/finish', 'apis/save']) {
+        const response = await fetch(`http://127.0.0.1:${fallback.address().port}/api/easy-proxy/${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(endpoint === 'apis/save' ? { id: 'demo', subagentPresets: [] } : { v: 1 })
+        });
+        assert.equal(response.status, endpoint === 'apis/save' ? 403 : 404);
+      }
+    } finally {
+      await new Promise((resolve) => { fallback.close(resolve); fallback.closeAllConnections(); });
+    }
   } finally {
     await host.dispose();
     await rm(tmpDir, { recursive: true, force: true });

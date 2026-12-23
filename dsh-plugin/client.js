@@ -16,7 +16,9 @@ window.__ModuleLoader__.load({
       discover: 'api/easy-proxy/apis/discover',
       subagentAuth: 'api/easy-proxy/subagent-auth',
       logs: 'api/easy-proxy/logs',
-      resetStats: 'api/easy-proxy/stats/reset'
+      resetStats: 'api/easy-proxy/stats/reset',
+      presetNext: 'api/easy-proxy/preset-jobs/next',
+      presetFinish: 'api/easy-proxy/preset-jobs/finish'
     };
 
     const EFFORT_OPTIONS = [
@@ -97,6 +99,197 @@ window.__ModuleLoader__.load({
       return json;
     }
 
+    // Keep the installed preset-enhance workbench protocol in one place.
+    const PE_API = 'preset-enhance/api';
+    const REVISION_CONFLICT = '预设已被其他窗口更新，请重新加载后再保存';
+    const bindingError = (code, definitive = false) => Object.assign(new Error(code), { code, definitive });
+    function validId(id) {
+      return typeof id === 'string' && id.trim().length > 0 && !/[\x00-\x1f\x7f-\x9f]/.test(id);
+    }
+
+    async function bridgeJson(path, signal, body) {
+      let response;
+      try {
+        response = await fetch(path, {
+          mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+          ...(body === undefined ? {} : {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+          })
+        });
+      } catch {
+        if (signal.aborted) throw bindingError('LINK_TIMEOUT');
+        throw bindingError('PAGE_UNAVAILABLE');
+      }
+      if (response.status === 401 || response.status === 403) throw bindingError('LOGIN_REQUIRED', true);
+      if (response.status === 404) throw bindingError('PRESET_UNAVAILABLE', true);
+      if (response.redirected || !response.headers.get('content-type')?.includes('application/json')) {
+        throw bindingError('PRESET_UNAVAILABLE', response.status === 400);
+      }
+      const value = await response.json().catch(() => null);
+      if (response.status === 400 && value?.error === REVISION_CONFLICT) throw bindingError('BINDING_CONFLICT');
+      if (!response.ok) throw bindingError(response.status === 400 ? 'PRESET_UNAVAILABLE' : 'PAGE_UNAVAILABLE', response.status === 400);
+      if (!value || typeof value !== 'object' || Array.isArray(value) || value.startupError || value.ok === false) {
+        throw bindingError('PRESET_UNAVAILABLE');
+      }
+      return value;
+    }
+
+    async function readPresetPicker(signal, sessionId) {
+      const query = new URLSearchParams({ picker: '1', presetId: '' });
+      if (sessionId !== undefined) query.set('sessionId', sessionId);
+      const data = await bridgeJson(`${PE_API}?${query}`, signal);
+      if (!Number.isSafeInteger(data.revision) || data.revision < 0 || !Array.isArray(data.presets)
+          || !data.presets.every((preset) => validId(preset?.id) && typeof preset.name === 'string')
+          || new Set(data.presets.map((preset) => preset.id)).size !== data.presets.length) {
+        throw bindingError('PRESET_UNAVAILABLE');
+      }
+      const presets = data.presets.map(({ id, name }) => ({ id, name }));
+      if (sessionId === undefined) return { revision: data.revision, presets };
+      if (data.sessionReady !== true || typeof data.explicit !== 'boolean' || typeof data.enabled !== 'boolean'
+          || (data.presetId !== null && !validId(data.presetId))) throw bindingError('SESSION_UNVERIFIED');
+      return { revision: data.revision, presets, explicit: data.explicit, enabled: data.enabled, presetId: data.presetId };
+    }
+
+    function checkPicker(data, presetId) {
+      if (!data.presets.some((preset) => preset.id === presetId)) throw bindingError('PRESET_MISSING');
+      if (!data.explicit) return false;
+      if (!data.enabled || data.presetId !== presetId) throw bindingError('BINDING_CONFLICT');
+      return true;
+    }
+
+    async function bindPresetJob(job, signal) {
+      const read = () => readPresetPicker(signal, job.sessionId);
+      let picker = await read();
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (checkPicker(picker, job.presetId)) return;
+        if (signal.aborted) throw bindingError('LINK_TIMEOUT');
+        try {
+          const written = await bridgeJson(PE_API, signal, {
+            action: 'select-session-preset', sessionId: job.sessionId, presetId: job.presetId, revision: picker.revision
+          });
+          if (!Number.isSafeInteger(written.revision) || written.revision < 0) throw bindingError('VERIFY_FAILED');
+        } catch (error) {
+          if (error.code === 'BINDING_CONFLICT' && attempt === 0) {
+            picker = await read();
+            continue;
+          }
+          if (error.definitive || ['BINDING_CONFLICT', 'LOGIN_REQUIRED', 'LINK_TIMEOUT'].includes(error.code) || signal.aborted) throw error;
+          // A lost POST response may have committed. Read once, never blindly write again.
+          if (checkPicker(await read(), job.presetId)) return;
+          throw error;
+        }
+        if (!checkPicker(await read(), job.presetId)) throw bindingError('VERIFY_FAILED');
+        return;
+      }
+    }
+
+    let wakePresetWorker = () => {};
+
+    function startPresetWorker(ctx) {
+      const doc = globalThis.document;
+      if (!doc?.addEventListener) return undefined;
+      let stopped = false;
+      let running = false;
+      let timer;
+      let controller;
+      let handling = false;
+      let backoff = 1000;
+      let loginReported = false;
+
+      function schedule(ms) {
+        clearTimeout(timer);
+        if (!stopped && !doc.hidden) timer = setTimeout(run, ms);
+      }
+
+      async function run() {
+        if (stopped || running || doc.hidden) return;
+        running = true;
+        controller = new AbortController();
+        let delay = 0;
+        try {
+          const status = await bridgeJson(API.status, AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]));
+          const link = status.dsh?.presetLink;
+          if (link?.bridgeVersion !== 1 || !link.channelAvailable || !link.mappedRoutes) {
+            delay = 30000;
+            return;
+          }
+          while (!stopped && !doc.hidden) {
+            const result = await bridgeJson(API.presetNext, AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]), { v: 1 });
+            if (result.ok !== true || !Object.hasOwn(result, 'job')
+                || Object.keys(result).some((key) => !['ok', 'job', 'idle'].includes(key))
+                || (Object.hasOwn(result, 'idle') && (result.idle !== true || result.job !== null))) {
+              throw bindingError('PRESET_UNAVAILABLE');
+            }
+            if (result.idle === true && result.job === null) { delay = 30000; break; }
+            if (result.job === null) continue;
+            const job = result.job;
+            if (!validId(job?.jobId) || !validId(job.sessionId) || !validId(job.presetId)
+                || !Number.isSafeInteger(job.remainingMs) || job.remainingMs <= 0 || Object.keys(job).length !== 4) {
+              throw bindingError('PRESET_UNAVAILABLE');
+            }
+            handling = true;
+            const deadline = new AbortController();
+            const expires = setTimeout(() => deadline.abort(), Math.max(0, job.remainingMs - 100));
+            const signal = AbortSignal.any([controller.signal, deadline.signal]);
+            try {
+              let outcome;
+              try {
+                await bindPresetJob(job, signal);
+                outcome = { outcome: 'bound' };
+              } catch (err) {
+                outcome = { outcome: 'failed', code: err.code || 'VERIFY_FAILED' };
+              }
+              if (!signal.aborted) {
+                const result = await bridgeJson(API.presetFinish, signal, { v: 1, jobId: job.jobId, ...outcome });
+                if (result.ok !== true) throw bindingError('VERIFY_FAILED');
+              }
+              if (outcome.code === 'LOGIN_REQUIRED') throw bindingError(outcome.code);
+            } finally {
+              clearTimeout(expires);
+              handling = false;
+            }
+            backoff = 1000;
+            loginReported = false;
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            delay = err.code === 'LOGIN_REQUIRED' ? 30000 : backoff;
+            backoff = Math.min(backoff * 2, 30000);
+            if (err.code === 'LOGIN_REQUIRED' && !loginReported) {
+              loginReported = true;
+              globalThis.console?.warn?.(isZh(ctx) ? 'EasyProxy 预设绑定需要恢复 DSH 页面登录。' : 'EasyProxy preset binding requires a logged-in DSH page.');
+            }
+          }
+        } finally {
+          running = false;
+          controller = null;
+          schedule(delay);
+        }
+      }
+
+      const wake = () => {
+        if (!running) schedule(0);
+      };
+      const visibility = () => {
+        if (doc.hidden) {
+          clearTimeout(timer);
+          if (!handling) controller?.abort();
+        } else wake();
+      };
+      wakePresetWorker = wake;
+      doc.addEventListener('visibilitychange', visibility);
+      globalThis.addEventListener('online', wake);
+      wake();
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+        controller?.abort();
+        doc.removeEventListener('visibilitychange', visibility);
+        globalThis.removeEventListener('online', wake);
+        if (wakePresetWorker === wake) wakePresetWorker = () => {};
+      };
+    }
+
     function PanelIcon(props) {
       const size = props?.size || 16;
       return h('svg', {
@@ -131,6 +324,7 @@ window.__ModuleLoader__.load({
       authHeader: 'auto',
       model: '',
       extraModelsText: '',
+      subagentPresets: [],
       maxConcurrency: '1',
       rpm: '10',
       onLimit: 'queue',
@@ -217,6 +411,7 @@ window.__ModuleLoader__.load({
         authHeader: api.authHeader || 'auto',
         model: api.model || '',
         extraModelsText: Array.isArray(api.extraModels) ? api.extraModels.join(', ') : '',
+        subagentPresets: Array.isArray(api.subagentPresets) ? api.subagentPresets.map(({ model, presetId }) => ({ model, presetId })) : [],
         maxConcurrency: String(api.maxConcurrency ?? 1),
         rpm: String(api.rpm ?? 10),
         onLimit: api.onLimit === 'reject' ? 'reject' : 'queue',
@@ -243,6 +438,25 @@ window.__ModuleLoader__.load({
         .split(/[\r\n,]+/)
         .map((s) => s.trim())
         .filter(Boolean);
+    }
+
+    function configuredModels(form) {
+      return new Set([form.model.trim() || form.id.trim(), ...parseExtraModelsText(form.extraModelsText)].filter(Boolean));
+    }
+
+    function presetMappingsForForm(form) {
+      const models = configuredModels(form);
+      return form.subagentPresets.filter((entry) => models.has(entry.model));
+    }
+
+    function setPresetSelection(form, model, presetId) {
+      return {
+        ...form,
+        subagentPresets: [
+          ...form.subagentPresets.filter((entry) => entry.model !== model),
+          ...(presetId ? [{ model, presetId }] : [])
+        ]
+      };
     }
 
     function suggestApiId(modelId) {
@@ -576,6 +790,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false);
       const [notice, setNotice] = useState(null); // { tone, text }
       const [form, setForm] = useState({ ...EMPTY_FORM });
+      const [presetDirectory, setPresetDirectory] = useState(null);
+      const [presetDirectoryError, setPresetDirectoryError] = useState('');
       const [gwForm, setGwForm] = useState({
         enabled: true,
         host: '127.0.0.1',
@@ -594,6 +810,22 @@ window.__ModuleLoader__.load({
       const [discoveredModels, setDiscoveredModels] = useState(null);
       const [discoverFilter, setDiscoverFilter] = useState('');
       const timerRef = useRef(null);
+      const presetEditable = statusData?.dsh?.presetLink?.bridgeVersion === 1 && statusData.dsh.presetLink.channelAvailable === true;
+
+      useEffect(() => {
+        if (tab !== 'form' || !presetEditable) return undefined;
+        let active = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        setPresetDirectory(null);
+        setPresetDirectoryError('');
+        void readPresetPicker(controller.signal).then(({ presets }) => {
+          if (active && !controller.signal.aborted) setPresetDirectory(presets);
+        }).catch((error) => {
+          if (active) setPresetDirectoryError(error.code);
+        }).finally(() => clearTimeout(timeout));
+        return () => { active = false; clearTimeout(timeout); controller.abort(); };
+      }, [tab, presetEditable, form.targetId]);
 
       const refreshAll = useCallback(async ({ includeConfig = false, includeLogs = false } = {}) => {
         try {
@@ -675,6 +907,47 @@ window.__ModuleLoader__.load({
           }
           return next;
         });
+      };
+
+      const renderPresetSelect = (model, showModel = false) => {
+        if (!model || form.protocol === 'passthrough') return null;
+        const selected = form.subagentPresets.find((entry) => entry.model === model)?.presetId || '';
+        const presets = presetDirectory || [];
+        const missing = selected && !presets.some((entry) => entry.id === selected);
+        return h('label', { key: model, style: S.field },
+          h('span', { style: S.label }, showModel ? `${model} · ${t('选择预设', 'Select preset')}` : t('选择预设', 'Select preset')),
+          h('select', {
+            style: S.input,
+            value: selected,
+            disabled: !presetEditable,
+            onChange: (e) => {
+              const presetId = e.target.value;
+              setForm((prev) => setPresetSelection(prev, model, presetId));
+            }
+          },
+          h('option', { value: '' }, t('沿用工作台规则', 'Use workbench rules')),
+          missing ? h('option', { value: selected }, presetDirectory
+            ? t(`预设已不存在 (${selected})`, `Missing preset (${selected})`)
+            : t(`已保存预设 (${selected})`, `Saved preset (${selected})`)) : null,
+          presets.map((preset) => {
+            const duplicate = presets.some((other) => other.id !== preset.id && other.name === preset.name);
+            const shortId = preset.id.slice(0, 8);
+            const collision = duplicate && presets.some((other) => other.id !== preset.id && other.name === preset.name && other.id.startsWith(shortId));
+            return h('option', { key: preset.id, value: preset.id }, duplicate
+              ? `${preset.name} (${collision ? preset.id : shortId})` : preset.name);
+          }))
+        );
+      };
+
+      const presetPickerHint = () => {
+        if (form.protocol === 'passthrough') return null;
+        if (!presetEditable) return h('div', { style: S.hint },
+          t('预设编辑暂不可用，请确认 DSH 已重启并加载新版 EasyProxy。', 'Preset editing unavailable. Restart DSH to load the updated EasyProxy.'));
+        if (presetDirectoryError) return h('div', { style: S.hint }, presetDirectoryError === 'LOGIN_REQUIRED'
+          ? t('请恢复 DSH 页面登录后重新打开编辑窗口。', 'Restore your DSH login and reopen the editor.')
+          : t('预设目录暂不可用，可保留或解除已有选择。', 'Preset list unavailable. You can keep or clear existing selections.'));
+        if (!presetDirectory) return h('div', { style: S.hint }, t('正在获取预设…', 'Loading presets…'));
+        return null;
       };
 
       const toggleEffort = (effortId) => {
@@ -822,6 +1095,9 @@ window.__ModuleLoader__.load({
             authHeader: form.authHeader.trim() || 'auto',
             model: form.model.trim(),
             extraModels: form.extraModelsText,
+            ...(presetEditable ? {
+              subagentPresets: presetMappingsForForm(form)
+            } : {}),
             maxConcurrency: Number(form.maxConcurrency || 1),
             rpm: Number(form.rpm || 0),
             onLimit: form.onLimit,
@@ -845,6 +1121,12 @@ window.__ModuleLoader__.load({
           });
           setConfigData(res.config);
           if (res.status) setStatusData(res.status);
+          if (presetEditable && (!Array.isArray(res.api.subagentPresets)
+              || res.api.subagentPresets.length !== payload.subagentPresets.length
+              || payload.subagentPresets.some((entry) => !res.api.subagentPresets.some((saved) => saved.model === entry.model && saved.presetId === entry.presetId)))) {
+            throw new Error(t('预设关联保存未得到确认，请重启 DSH 后重试。', 'Preset mappings were not confirmed. Restart DSH and retry.'));
+          }
+          wakePresetWorker();
           setNotice({
             tone: 'ok',
             text: t(
@@ -992,7 +1274,7 @@ window.__ModuleLoader__.load({
               h('h1', { style: S.title }, 'EasyProxy'),
               h('p', { style: S.subtitle },
                 listenUrl
-                  ? `${listenUrl} · v${statusData?.version || '0.1.0'}`
+                  ? `${listenUrl} · v${statusData?.version || '0.3.0'}`
                   : t('API 并发 / RPM 限流网关与单轮子代理插件', 'Concurrency & RPM API gateway + one-turn subagent skill'))
             ),
             h('span', { style: S.badge(statusTone) },
@@ -1299,7 +1581,9 @@ window.__ModuleLoader__.load({
                   autoCorrect: 'off',
                   style: S.monoInput,
                   onChange: (e) => updateField('model', e.target.value)
-                })
+                }),
+                renderPresetSelect(form.model.trim() || form.id.trim()),
+                presetPickerHint()
               )
             ),
 
@@ -1530,7 +1814,9 @@ window.__ModuleLoader__.load({
                       placeholder: 'gpt-4.1-mini, o4-mini',
                       style: S.monoInput,
                       onChange: (e) => updateField('extraModelsText', e.target.value)
-                    })
+                    }),
+                    [...new Set(extraModelsList)].filter((model) => model !== (form.model.trim() || form.id.trim()))
+                      .map((model) => renderPresetSelect(model, true))
                   ),
                   h('div', { style: S.field },
                     h('label', { style: S.label }, t('排队超时 (ms)', 'Queue timeout (ms)')),
@@ -1756,6 +2042,7 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      ctx.effect(() => startPresetWorker(ctx));
       ctx.effect(() => {
         const disposeMain = ctx.slots.inject('main', () =>
           ctx.slots.register({ name: 'main', key: 'easy-proxy' }, function BoundEasyProxyPanel() {
